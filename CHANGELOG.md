@@ -6,34 +6,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+## 0.7.3 - 2026-11-30
+
+### Added
+
+- Release tarballs are reproducible: the same commit builds the same `.tar.gz`, byte for byte,
+  in any folder (`scripts/build-release.sh`, `scripts/package.sh`), and CI checks it.
+- Protocol (docs/protocol.md): any relay call may be answered `503` with `Retry-After` (for
+  example in a maintenance window), and clients ask again no sooner than that. The relay's
+  limits on open waits per machine (8 of a phone's 32), on waits that send no request, and on
+  checkouts (the new `rate_limited` scope `relay`), marked planned.
+
 ### Changed
 
-- When the relay answers `503` with `Retry-After` (as in a maintenance window), sealctl waits
-  that long before asking again: a request waiting for your phone is sent again until its five
-  minutes are up instead of failing at once, a delayed `unseal` keeps waiting, and the daemon
-  sends its status (a lock included) once the relay is back. A single command says when to try
-  again.
-- A request refused because too many requests from this machine already wait for your
-  phone waits for one of them to finish, instead of reporting the phone's daily limit.
+- While the relay is down for maintenance (`503` with `Retry-After`), sealctl waits that long
+  before asking again: a request waiting for your phone is sent again until its five minutes
+  are up instead of failing at once, a delayed `unseal` keeps waiting, and the daemon sends its
+  status (a lock included) once the relay is back. A single command says when to try again.
+- When too many requests from this machine already wait for your phone, a new one waits for one
+  of them to finish, instead of reporting the phone's daily limit.
+- `sealctl pair`, `sealctl buy` and `sealctl unseal` (waiting for a delayed approval) ask the
+  relay less often while they wait, with jitter. They back off when the relay fails and stop on
+  a final answer such as the phone's daily limit.
 - The session daemon brings the login service file that an earlier version installed up to
   date when it starts (the stop timeout that gives it time to lock). On Linux the new settings
   apply at once; on macOS at the next login or `sealctl pair`.
-- `sealctl pair`, `sealctl buy` and `sealctl unseal` (waiting for a delayed approval) ask the
-  relay less often while they wait, with jitter; they back off when the relay fails and stop on
-  a final answer such as the phone's daily limit.
+- Linux: `unseal --to keychain` talks to the Secret Service through `secret-service` 6 and
+  `zbus` 6 instead of `keyring` 3, and desktop notifications use `zbus` 6. Items written by
+  earlier versions are found and replaced as before. `Cargo.lock` has 30 fewer crates.
+- The relay connection uses `tokio-tungstenite` 0.30.
+- sealctl-core uses `curve25519-dalek` 5.1.0, which fixes RUSTSEC-2026-0620 (its AVX-512
+  backend, which sealctl's builds don't use).
+- Supply chain: `cargo vet` covers every crate sealctl-core depends on through trusted
+  publishers and audits instead of exemptions. The audits were written by an AI agent and are
+  not human audits.
+
+### Fixed
+
 - Ctrl-C of `ssh` or `ssh-keygen` while its signature waits for the phone withdraws the request
   there, as Ctrl-C of a sealctl command does.
 - `sealctl seal volume` of an APFS volume writes its `sealctl <seed>` passphrase hint before it
   changes the passphrase, and puts your own hint back if the change fails or is undone. Sealing
   a volume that a seal which did not finish has changed already names that seed and
   `sealctl recover`.
-- Linux: `unseal --to keychain` talks to the Secret Service through `secret-service` 6 and
-  `zbus` 6 instead of `keyring` 3, and desktop notifications use `zbus` 6. Items written by
-  earlier versions are found and replaced as before. `Cargo.lock` has 30 fewer crates.
-- Release tarballs are reproducible: the same commit builds the same `.tar.gz`, byte for byte,
-  in any folder (`scripts/build-release.sh`, `scripts/package.sh`), and CI checks it.
-- `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620) for sealctl-core's X25519 and Ed25519. The
-  release binaries are built without the AVX-512 backend that the advisory is about.
 - macOS: a lock, `volume open` and the passphrase check of `seal volume` read the disk images
   list again when it leaves out a sparse bundle, as macOS does for a moment while other images
   attach or detach. A lock no longer passes over an open volume, `volume open` no longer
