@@ -18,7 +18,8 @@ fn recover(home: &Path, target: &str, words: Option<&[String]>) -> (i32, String,
     let mut c = Command::new(env!("CARGO_BIN_EXE_sealctl"));
     c.env_clear()
         .env("HOME", home)
-        .env("PATH", std::env::var("PATH").unwrap())
+        .env("PATH", common::test_path(home))
+        .env("SEALCTL_NO_NOTIFY", "1")
         .env("SEALCTL_AGENT", "0")
         .env("SEALCTL_RELAY", "http://127.0.0.1:9")
         .env("SEALCTL_SUDO_NONINTERACTIVE", "1")

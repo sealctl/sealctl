@@ -42,6 +42,45 @@ pub fn canary() -> String {
     )
 }
 
+/// Programs that would reach the developer's desktop: `open` and `xdg-open` (a browser tab
+/// with a checkout link), and the clipboard tools. Tests run stand-ins of these instead.
+const DESKTOP_TOOLS: &[&str] = &["open", "xdg-open", "pbcopy", "wl-copy", "xclip"];
+
+/// The PATH for a `sealctl` run with `home` as HOME: a folder of stand-ins for
+/// [`DESKTOP_TOOLS`] first, then the test's own PATH, so no test opens a browser tab or writes
+/// the clipboard on the machine that runs it. Each stand-in reads its stdin and adds a line
+/// `<program> <arguments>` to [`desktop_log`].
+pub fn test_path(home: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("test-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = desktop_log(home);
+    for tool in DESKTOP_TOOLS {
+        let path = bin.join(tool);
+        if path.exists() {
+            continue;
+        }
+        // written whole, then renamed: a run in another thread never sees half a script
+        let tmp = bin.join(format!(".{tool}.tmp"));
+        std::fs::write(
+            &tmp,
+            format!(
+                "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' \"{tool} $*\" >> '{}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+/// Where the stand-ins of [`test_path`] record their calls.
+pub fn desktop_log(home: &Path) -> PathBuf {
+    home.join("desktop.log")
+}
+
 impl Env {
     /// Against the live relay when `SEALCTL_TEST_RELAY` is set, else a fake one.
     pub fn new() -> Env {
@@ -114,7 +153,7 @@ impl Env {
         let h = self.h();
         c.env_clear()
             .env("HOME", h)
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("PATH", test_path(h))
             .env("USER", "tester")
             .env("TMPDIR", std::env::temp_dir())
             .env("XDG_STATE_HOME", h.join("s"))

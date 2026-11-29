@@ -1147,7 +1147,7 @@ fn a_git_signature_from_an_agent_shows_a_desktop_notification() {
         std::process::Command::new("git")
             .env_clear()
             .env("HOME", env.h())
-            .env("PATH", std::env::var("PATH").unwrap())
+            .env("PATH", common::test_path(env.h()))
             .env("XDG_STATE_HOME", env.h().join("s"))
             .env("SEALCTL_NO_SERVICE", "1")
             .env("SEALCTL_RELAY", &env.origin)

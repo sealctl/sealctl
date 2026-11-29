@@ -391,7 +391,7 @@ fn stand_in_hdiutil(env: &Env, body: &str) -> String {
     )
     .unwrap();
     std::fs::set_permissions(bin.join("hdiutil"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+    format!("{}:{}", bin.display(), common::test_path(env.h()))
 }
 
 /// `sealctl args` with `path` as PATH (the daemon it starts gets it too).
@@ -1246,7 +1246,7 @@ fn sealing_an_apfs_volume_resumed_after_a_kill_at_its_passphrase_change_names_it
     )
     .unwrap();
     std::fs::set_permissions(bin.join("diskutil"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let path = format!("{}:{}", bin.display(), common::test_path(env.h()));
     let (status, screen) = seal_apfs(&env, "work", &uuid, &own, Some(&path), None);
     assert_eq!(status.code(), Some(1), "{screen}");
     assert!(screen.contains("stand-in: refused"), "{screen}");
@@ -1303,7 +1303,8 @@ fn sealing_an_apfs_volume_resumed_after_a_kill_at_its_passphrase_change_names_it
     let mut c = Command::new(env!("CARGO_BIN_EXE_sealctl"));
     c.env_clear()
         .env("HOME", other.path())
-        .env("PATH", std::env::var("PATH").unwrap())
+        .env("PATH", common::test_path(other.path()))
+        .env("SEALCTL_NO_NOTIFY", "1")
         .env("SEALCTL_AGENT", "0")
         .env("SEALCTL_RELAY", "http://127.0.0.1:9")
         .args(["recover", &uuid]);

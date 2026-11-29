@@ -37,10 +37,7 @@ fn setup() -> (Env, String, String) {
 
 fn unseal(env: &Env, args: &[&str], extra_env: &[(&str, String)]) -> (i32, String) {
     let mut c = env.cmd();
-    c.env(
-        "PATH",
-        format!("{}:{}", fixtures(), std::env::var("PATH").unwrap()),
-    );
+    c.env("PATH", format!("{}:{}", fixtures(), common::test_path(env.h())));
     for (k, v) in extra_env {
         c.env(k, v);
     }
@@ -258,13 +255,10 @@ fn plan_rows_name_the_chosen_store() {
     let (env, _, _) = setup();
     let rows = |args: &[&str]| {
         let mut c = env.cmd();
-        c.env(
-            "PATH",
-            format!("{}:{}", fixtures(), std::env::var("PATH").unwrap()),
-        )
-        .env("FAKE_STORE", env.h().join("fake-store"))
-        .args(["unseal", "--all", "--dry-run"])
-        .args(args);
+        c.env("PATH", format!("{}:{}", fixtures(), common::test_path(env.h())))
+            .env("FAKE_STORE", env.h().join("fake-store"))
+            .args(["unseal", "--all", "--dry-run"])
+            .args(args);
         let (code, _, screen) = Pty::spawn(c).wait(Duration::from_secs(30));
         assert_eq!(code, 0, "{screen}");
         screen
