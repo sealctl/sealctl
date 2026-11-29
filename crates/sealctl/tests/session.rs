@@ -63,7 +63,8 @@ fn ssh_agent_and_git_signing() {
         std::process::Command::new("git")
             .env_clear()
             .env("HOME", env.h())
-            .env("PATH", std::env::var("PATH").unwrap())
+            .env("PATH", common::test_path(env.h()))
+            .env("SEALCTL_NO_NOTIFY", "1")
             .env("XDG_STATE_HOME", env.h().join("s"))
             .env("SEALCTL_NO_SERVICE", "1")
             .env("SEALCTL_RELAY", &env.origin)
@@ -156,6 +157,7 @@ fn buy_seats_and_claim_a_code() {
     env.pair();
     let fake_phone = env.phone.id();
     let relay_pay = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let opened = common::next_desktop_call(env.h());
     let child = env
         .cmd()
         .args(["buy", "--seats", "3"])
@@ -169,7 +171,22 @@ fn buy_seats_and_claim_a_code() {
     let o = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(0), "{err}");
-    assert!(String::from_utf8_lossy(&o.stdout).contains("https://checkout.example.test/"));
+    let out = String::from_utf8_lossy(&o.stdout);
+    let url = out
+        .lines()
+        .find(|l| l.starts_with("https://checkout.example.test/"))
+        .unwrap_or_else(|| panic!("the checkout link is printed: {out}"));
+    // the link went to the browser opener: the stand-in on the test PATH (common::test_path),
+    // never a real browser
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let call = opened
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the browser opener was started");
+    assert_eq!(call, format!("{opener} {url}"));
     let code = relay_pay.lock().unwrap().clone().unwrap();
     assert!(
         err.contains(&format!(
@@ -524,7 +541,8 @@ fn recover_a_store_with_the_words() {
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sealctl"));
     c.env_clear()
         .env("HOME", other.path())
-        .env("PATH", std::env::var("PATH").unwrap())
+        .env("PATH", common::test_path(other.path()))
+        .env("SEALCTL_NO_NOTIFY", "1")
         .env("SEALCTL_AGENT", "0")
         .env("SEALCTL_RELAY", "http://127.0.0.1:9")
         .args(["recover", store.to_str().unwrap(), "--name", "shop/key"]);
@@ -541,7 +559,8 @@ fn recover_a_store_with_the_words() {
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sealctl"));
     c.env_clear()
         .env("HOME", other.path())
-        .env("PATH", std::env::var("PATH").unwrap())
+        .env("PATH", common::test_path(other.path()))
+        .env("SEALCTL_NO_NOTIFY", "1")
         .env("SEALCTL_AGENT", "0")
         .args(["recover", store.to_str().unwrap(), "--name", "shop/key"]);
     let pty = Pty::spawn(c);

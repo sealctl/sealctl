@@ -42,6 +42,74 @@ pub fn canary() -> String {
     )
 }
 
+/// Programs that would reach the developer's desktop: `open` and `xdg-open` (a browser tab
+/// with a checkout link), and the clipboard tools. Tests run stand-ins of these instead.
+const DESKTOP_TOOLS: &[&str] = &["open", "xdg-open", "pbcopy", "wl-copy", "xclip"];
+
+/// The PATH for a `sealctl` run with `home` as HOME: a folder of stand-ins for
+/// [`DESKTOP_TOOLS`] first, then the test's own PATH, so no test opens a browser tab or writes
+/// the clipboard on the machine that runs it. Each stand-in reads its stdin and adds a line
+/// `<program> <arguments>` to [`desktop_log`], and writes the same line to the pipe of
+/// [`next_desktop_call`] when a test waits on one.
+pub fn test_path(home: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("test-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = desktop_log(home);
+    let fifo = desktop_fifo(home);
+    for tool in DESKTOP_TOOLS {
+        let path = bin.join(tool);
+        if path.exists() {
+            continue;
+        }
+        // written whole, then renamed: a run in another thread never sees half a script
+        let tmp = bin.join(format!(".{tool}.tmp"));
+        std::fs::write(
+            &tmp,
+            format!(
+                "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' \"{tool} $*\" >> '{}'\n\
+                 if [ -p '{1}' ]; then printf '%s\\n' \"{tool} $*\" > '{1}'; fi\n",
+                log.display(),
+                fifo.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+/// Where the stand-ins of [`test_path`] record their calls.
+pub fn desktop_log(home: &Path) -> PathBuf {
+    home.join("desktop.log")
+}
+
+fn desktop_fifo(home: &Path) -> PathBuf {
+    home.join("desktop.fifo")
+}
+
+/// The next call of a stand-in of [`test_path`] (`<program> <arguments>`), as an explicit
+/// signal: a named pipe the stand-in writes its line to, read by a thread of its own, so the
+/// test blocks on `recv_timeout` instead of polling. Needed where sealctl starts the program
+/// without waiting for it (the browser opener), so it may still run after sealctl exits. Call
+/// it before the command; the pipe is removed once read, so later calls only go to the log.
+pub fn next_desktop_call(home: &Path) -> std::sync::mpsc::Receiver<String> {
+    let fifo = desktop_fifo(home);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // blocks until a stand-in opens the pipe; its line ends when it closes it
+        let mut line = String::new();
+        let read = std::fs::File::open(&fifo).and_then(|mut f| f.read_to_string(&mut line));
+        let _ = std::fs::remove_file(&fifo);
+        if read.is_ok() {
+            let _ = tx.send(line.trim_end().to_string());
+        }
+    });
+    rx
+}
+
 impl Env {
     /// Against the live relay when `SEALCTL_TEST_RELAY` is set, else a fake one.
     pub fn new() -> Env {
@@ -114,7 +182,7 @@ impl Env {
         let h = self.h();
         c.env_clear()
             .env("HOME", h)
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("PATH", test_path(h))
             .env("USER", "tester")
             .env("TMPDIR", std::env::temp_dir())
             .env("XDG_STATE_HOME", h.join("s"))
