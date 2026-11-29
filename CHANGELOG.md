@@ -32,6 +32,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   earlier versions are found and replaced as before. `Cargo.lock` has 30 fewer crates.
 - Release tarballs are reproducible: the same commit builds the same `.tar.gz`, byte for byte,
   in any folder (`scripts/build-release.sh`, `scripts/package.sh`), and CI checks it.
+- macOS: a lock, `volume open` and the passphrase check of `seal volume` read the disk images
+  list again when it leaves out a sparse bundle, as macOS does for a moment while other images
+  attach or detach. A lock no longer passes over an open volume, `volume open` no longer
+  reports a volume it just mounted as `image attached but not mounted`, and the passphrase
+  check no longer leaves the bundle attached (`still attached after a key check`).
 
 ## 0.7.2 - 2026-11-27
 
