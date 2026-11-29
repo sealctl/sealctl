@@ -34,14 +34,22 @@ struct Attachment {
 }
 
 /// The attachments of the image at `path`, from `hdiutil info`. While an image attaches or
-/// detaches (this one, or another one beside it), `hdiutil info` can list it without its
-/// devices (`blockcount : <unknown>`, no `/dev` lines), and still exit 0; read as it is, that
-/// is "not attached", and a lock would pass over a mounted volume or report it closed while
-/// it stays mounted. So an incomplete listing of this image is read again, every 100 ms for a
-/// second at most, and is an error if it stays incomplete.
+/// detaches (this one, or another one beside it), `hdiutil info` can exit 0 with a listing
+/// that is wrong for a moment, and read as it is, a lock would pass over a mounted volume or
+/// report it closed while it stays mounted, an open would report a volume it just mounted as
+/// not mounted, and a key check would leave its attachment behind:
+/// - It can list the image without its devices (`blockcount : <unknown>`, no `/dev` lines).
+///   Such a listing is read again, every 100 ms for a second at most, and is an error if it
+///   stays incomplete.
+/// - It can leave the image out altogether, with every other image of the disk images
+///   framework, for one read: an image attached and mounted for a while, or one whose
+///   `hdiutil attach` has just returned (a few reads in a hundred right after an attach, while
+///   other images attach and detach). So "not attached" is the answer only when
+///   [`ABSENT_READS`] reads, 100 ms apart, all leave it out.
 fn attachments(path: &std::path::Path) -> Result<Vec<Attachment>> {
     const READS: u32 = 10;
     let want = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut absent = 0;
     for read in 1..=READS {
         let out = check(
             crate::util::system_cmd("hdiutil").arg("info").output()?,
@@ -51,9 +59,17 @@ fn attachments(path: &std::path::Path) -> Result<Vec<Attachment>> {
             std::fs::canonicalize(image).unwrap_or_else(|_| image.into()) == want
         });
         match found {
-            Some(found) => return Ok(found),
-            None if read < READS => std::thread::sleep(std::time::Duration::from_millis(100)),
-            None => {}
+            Some(found) if !found.is_empty() => return Ok(found),
+            Some(found) => {
+                absent += 1;
+                if absent == ABSENT_READS {
+                    return Ok(found);
+                }
+            }
+            None => absent = 0,
+        }
+        if read < READS {
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
     bail!(
@@ -61,6 +77,10 @@ fn attachments(path: &std::path::Path) -> Result<Vec<Attachment>> {
         path.display()
     )
 }
+
+/// How many reads of `hdiutil info`, 100 ms apart, must all leave an image out before it counts
+/// as not attached ([`attachments`]).
+const ABSENT_READS: u32 = 3;
 
 /// The attachments in `hdiutil info` text whose image-path passes `is_ours`; `None` when one
 /// of them is listed incomplete (no `/dev` entries, or its size `<unknown>`).

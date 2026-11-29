@@ -34,6 +34,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   in any folder (`scripts/build-release.sh`, `scripts/package.sh`), and CI checks it.
 - `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620) for sealctl-core's X25519 and Ed25519. The
   release binaries are built without the AVX-512 backend that the advisory is about.
+- macOS: a lock, `volume open` and the passphrase check of `seal volume` read the disk images
+  list again when it leaves out a sparse bundle, as macOS does for a moment while other images
+  attach or detach. A lock no longer passes over an open volume, `volume open` no longer
+  reports a volume it just mounted as `image attached but not mounted`, and the passphrase
+  check no longer leaves the bundle attached (`still attached after a key check`).
 
 ## 0.7.2 - 2026-11-27
 

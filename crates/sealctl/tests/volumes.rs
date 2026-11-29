@@ -268,19 +268,31 @@ fn until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
     f()
 }
 
-/// Whether `hdiutil info` lists an image at `bundle`.
+/// Whether `hdiutil info` lists an image at `bundle`. While other images attach or detach, a
+/// read can leave out an image that is attached (see [`leaves_out_once`]), so "not attached"
+/// takes three reads 100 ms apart that all leave it out.
 fn attached(bundle: &std::path::Path) -> bool {
     let real = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
-    let info = Command::new("hdiutil").arg("info").output().unwrap();
-    let info = String::from_utf8_lossy(&info.stdout);
-    info.lines().any(|l| {
-        l.strip_prefix("image-path")
-            .and_then(|r| r.split_once(':'))
-            .is_some_and(|(_, p)| {
-                let p = std::path::Path::new(p.trim());
-                p == bundle || p == real
-            })
-    })
+    let listed = || {
+        let info = Command::new("hdiutil").arg("info").output().unwrap();
+        String::from_utf8_lossy(&info.stdout).lines().any(|l| {
+            l.strip_prefix("image-path")
+                .and_then(|r| r.split_once(':'))
+                .is_some_and(|(_, p)| {
+                    let p = std::path::Path::new(p.trim());
+                    p == bundle || p == real
+                })
+        })
+    };
+    for read in 0..3 {
+        if read > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if listed() {
+            return true;
+        }
+    }
+    false
 }
 
 /// The last `/dev` entry (the file system) of the image at `bundle` in `hdiutil info`.
@@ -568,6 +580,129 @@ fn a_lock_closes_a_volume_a_service_holds_for_a_few_seconds() {
     assert!(!attached(&bundle), "{}", report(&env, "lock", &lock));
     let refusals = std::fs::read_to_string(&refused).unwrap_or_default();
     assert_eq!(refusals.lines().count(), 5, "every refusal was tried again");
+}
+
+/// A stand-in body for [`stand_in_hdiutil`]: `hdiutil info` that leaves this HOME's images out
+/// once. While other images attach or detach, the real `hdiutil info` sometimes lists none of
+/// the images of the disk images framework (exit 0, only the system's own images), for a
+/// single read: an image attached and mounted for a while, or one whose `hdiutil attach` has
+/// just returned. The next `info` leaves them out once `leave-out-next-info` exists, or after an
+/// `attach` (a key check's `attach -nomount` for `leave-out-after-key-check`) while
+/// `leave-out-after-attach` exists. Each time, a line goes to `left-out.log`.
+fn leaves_out_once(env: &Env) -> String {
+    let h = env.h().display().to_string();
+    let real = std::fs::canonicalize(env.h()).unwrap().display().to_string();
+    format!(
+        "if [ \"$1\" = attach ]; then\n  \
+         case \" $* \" in *' -nomount '*) a='{h}/leave-out-after-key-check';; \
+         *) a='{h}/leave-out-after-attach';; esac\n  \
+         if [ -e \"$a\" ]; then rm -f \"$a\"; : > '{h}/leave-out-next-info'; fi\nfi\n\
+         if [ \"$1\" = info ] && [ -e '{h}/leave-out-next-info' ]; then\n  \
+         rm -f '{h}/leave-out-next-info'\n  \
+         echo left out >> '{h}/left-out.log'\n  \
+         /usr/bin/hdiutil info | H='{h}' R='{real}' perl -0777 -ne \
+         'print grep {{ index($_, $ENV{{H}}) < 0 && index($_, $ENV{{R}}) < 0 }} split /^(?==+$)/m'\n  \
+         exit 0\nfi"
+    )
+}
+
+/// A lock whose first `hdiutil info` leaves the open volume out does not pass over it as
+/// closed (it said nothing and left the volume mounted): an image left out is read again, and
+/// the lock closes it.
+#[test]
+fn a_lock_closes_a_volume_that_hdiutil_info_left_out_once() {
+    let mut env = Env::new();
+    env.pair();
+    // the daemon started for the pairing has the plain PATH; the next command starts another
+    env.stop_daemon();
+    let path = stand_in_hdiutil(&env, &leaves_out_once(&env));
+    let bundle = env.h().join("r.sparsebundle");
+    let (code, _, err) = create_r(&env, &path);
+    assert_eq!(code, 0, "{err}");
+    let _detach = Detach(&env, bundle.clone(), env.h().join("mnt/r"));
+    std::fs::write(env.h().join("leave-out-next-info"), b"").unwrap();
+    let lock = run_with_path(&env, &path, &["lock"]);
+    assert!(
+        env.h().join("left-out.log").exists(),
+        "the stand-in left the image out"
+    );
+    assert_eq!(lock.0, 0, "{}", report(&env, "lock", &lock));
+    assert!(
+        lock.1.contains("Volume r closed."),
+        "the lock closed the volume\n{}",
+        report(&env, "lock", &lock)
+    );
+    assert!(!attached(&bundle), "{}", report(&env, "lock", &lock));
+}
+
+/// `volume open` whose first `hdiutil info` after the attach leaves the new attachment out
+/// opens the volume, instead of "image attached but not mounted" with the image left attached.
+#[test]
+fn volume_open_when_hdiutil_info_left_the_new_attachment_out() {
+    let mut env = Env::new();
+    env.pair();
+    env.stop_daemon();
+    let path = stand_in_hdiutil(&env, &leaves_out_once(&env));
+    let bundle = env.h().join("r.sparsebundle");
+    let mnt = env.h().join("mnt/r");
+    let (code, _, err) = create_r(&env, &path);
+    assert_eq!(code, 0, "{err}");
+    let _detach = Detach(&env, bundle.clone(), mnt.clone());
+    let (code, _, err) = run_with_path(&env, &path, &["volume", "close", "r"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!attached(&bundle));
+    std::fs::write(env.h().join("leave-out-after-attach"), b"").unwrap();
+    let (open, _) = env.with_phone(Answer::Session, || {
+        run_with_path(&env, &path, &["volume", "open", "r"])
+    });
+    assert!(
+        env.h().join("left-out.log").exists(),
+        "the stand-in left the image out"
+    );
+    assert_eq!(open.0, 0, "{}", report(&env, "volume open", &open));
+    assert_eq!(open.1.trim(), mnt.to_str().unwrap());
+    assert!(attached(&bundle));
+    let (code, _, err) = run_with_path(&env, &path, &["volume", "close", "r"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+/// A key check (`seal volume` of an existing bundle checks its passphrase with
+/// `hdiutil attach -nomount`) whose next `hdiutil info` leaves the check's attachment out still
+/// detaches it, instead of "still attached after a key check".
+#[test]
+fn a_key_check_detaches_what_hdiutil_info_left_out_once() {
+    let mut env = Env::new();
+    env.pair();
+    let path = stand_in_hdiutil(&env, &leaves_out_once(&env));
+    let own = canary();
+    let bundle = env.h().join("mine.sparsebundle");
+    sealctl::volume::sparsebundle::create_image(&bundle, "32m", "mine", own.as_bytes()).unwrap();
+    let _detach = Detach(&env, bundle.clone(), env.h().join("mnt/mine"));
+    std::fs::write(env.h().join("leave-out-after-key-check"), b"").unwrap();
+    let mut c = env.cmd();
+    c.env("PATH", &path).args([
+        "seal",
+        "volume",
+        "mine",
+        bundle.to_str().unwrap(),
+        "--mountpoint",
+        env.h().join("mnt/mine").to_str().unwrap(),
+    ]);
+    let pty = Pty::spawn(c);
+    pty.expect("Passphrase of", Duration::from_secs(30));
+    let _phone = PhoneThread::start(env.phone.clone(), pty.screen.clone(), Pick::Right, None);
+    pty.line(&own);
+    let (code, _, screen) = pty.wait(Duration::from_secs(120));
+    assert!(
+        env.h().join("left-out.log").exists(),
+        "the stand-in left the image out"
+    );
+    assert_eq!(code, 0, "{screen}");
+    assert!(!attached(&bundle), "nothing of the check stays attached");
+    assert!(
+        !hdiutil_opens(&bundle, &own),
+        "sealed: the old passphrase no longer opens it"
+    );
 }
 
 /// A lock while an `open` is mounting an auto volume (SPEC 6.5): the lock's unmount waits for
