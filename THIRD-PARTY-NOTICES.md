@@ -5966,8 +5966,8 @@ SOFTWARE.
 
 Used by:
 
-- sealctl 0.7.2 (https://github.com/sealctl/sealctl)
-- sealctl-core 0.7.2 (https://github.com/sealctl/sealctl)
+- sealctl 0.7.3 (https://github.com/sealctl/sealctl)
+- sealctl-core 0.7.3 (https://github.com/sealctl/sealctl)
 - libm 0.2.16 (https://github.com/rust-lang/compiler-builtins)
 - raunch 1.0.1 (https://github.com/bbqsrc/raunch)
 
