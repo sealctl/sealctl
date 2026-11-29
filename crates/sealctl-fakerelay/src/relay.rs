@@ -19,11 +19,13 @@ use sealctl_core::relay_auth::{verify_relay_headers, RelayHeaders};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-/// Something sent to a socket: a text frame, or a text frame then close.
+/// Something sent to a socket: a text frame, a text frame then close, or a close with code
+/// 1012 (the relay restarting, as at the start of its maintenance window).
 #[derive(Debug, Clone)]
 enum Out {
     Text(String),
     Close(String),
+    Restart,
 }
 
 struct Pending {
@@ -127,6 +129,30 @@ pub struct App {
     stall_machine_sockets: Arc<std::sync::atomic::AtomicBool>,
     /// Machine socket upgrades asked for so far.
     machine_socket_tries: Arc<std::sync::atomic::AtomicU64>,
+    /// Signed calls counted by method and part of the path, some answered in place of the
+    /// route (to test how clients poll).
+    watched: Arc<Mutex<Vec<Watched>>>,
+    /// While set, `GET .../delayed/{id}` leaves out a released reply (a relay that has not
+    /// released it yet).
+    hold_delayed: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, the maintenance window: every call answers `503 maintenance` with this
+    /// `Retry-After` (relay SPEC 3.18).
+    maintenance: Arc<Mutex<Option<u64>>>,
+    /// Calls answered `503 maintenance`: when (Unix ms), and `METHOD path`.
+    maintenance_calls: Arc<Mutex<Vec<(u64, String)>>>,
+    /// Waits counted for a machine on top of its own (as if open on other sockets).
+    other_waits: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// Open waits per machine (protocol.md, Limits).
+const WAITS_PER_MACHINE: usize = 8;
+
+/// Signed calls with `method` whose path contains `part`.
+struct Watched {
+    method: String,
+    part: String,
+    calls: u64,
+    answer: Option<(u16, Value)>,
 }
 
 fn now_ms() -> u64 {
@@ -166,6 +192,11 @@ impl FakeRelay {
             phone_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             stall_machine_sockets: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             machine_socket_tries: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            watched: Arc::default(),
+            hold_delayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance: Arc::default(),
+            maintenance_calls: Arc::default(),
+            other_waits: Arc::default(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let a2 = app.clone();
@@ -241,6 +272,82 @@ impl FakeRelay {
         self.app
             .machine_socket_tries
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Counts signed calls with `method` whose path contains `part` (from now on), and with
+    /// `answer` set gives them that status and body instead of the route's answer.
+    pub fn watch(&self, method: &str, part: &str, answer: Option<(u16, Value)>) {
+        let mut w = self.app.watched.lock().unwrap();
+        match w.iter_mut().find(|w| w.method == method && w.part == part) {
+            Some(r) => r.answer = answer,
+            None => w.push(Watched {
+                method: method.into(),
+                part: part.into(),
+                calls: 0,
+                answer,
+            }),
+        }
+    }
+
+    /// Signed calls counted by [`FakeRelay::watch`] for `method` and `part`.
+    pub fn calls(&self, method: &str, part: &str) -> u64 {
+        let w = self.app.watched.lock().unwrap();
+        w.iter()
+            .find(|w| w.method == method && w.part == part)
+            .map_or(0, |w| w.calls)
+    }
+
+    /// While `on`, `GET .../delayed/{id}` leaves out a released reply.
+    pub fn hold_delayed_replies(&self, on: bool) {
+        self.app
+            .hold_delayed
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Starts (`Some(retry_after)`) or ends (`None`) a maintenance window, as the relay's
+    /// `MAINTENANCE` secret does (relay SPEC 3.18): every call, health included, answers
+    /// `503 {"error": "maintenance", "retryAfter": N}` with `Retry-After: N`, and the start
+    /// closes every open socket with 1012. Requests waiting on the relay go with their sockets.
+    pub fn maintenance(&self, retry_after: Option<u64>) {
+        *self.app.maintenance.lock().unwrap() = retry_after;
+        if retry_after.is_none() {
+            return;
+        }
+        let mut g = self.app.inner.lock().unwrap();
+        for p in g.phones.values_mut() {
+            for (_, r) in std::mem::take(&mut p.pending) {
+                let _ = r.tx.send(Out::Restart);
+            }
+            for (_, t) in p.machine_sockets.drain() {
+                let _ = t.send(Out::Restart);
+            }
+            for t in p.phone_sockets.drain(..) {
+                let _ = t.send(Out::Restart);
+            }
+        }
+    }
+
+    /// When (Unix ms) the calls whose `METHOD path` contains `part` were answered
+    /// `503 maintenance`, in order.
+    pub fn maintenance_calls(&self, part: &str) -> Vec<u64> {
+        self.app
+            .maintenance_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, c)| c.contains(part))
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
+    /// Counts `n` more open waits for `machine` than it has, as if other requests from it
+    /// waited on the phone: at 8 its wait upgrades answer `429 too_many_pending`.
+    pub fn other_waits(&self, machine: &str, n: usize) {
+        self.app
+            .other_waits
+            .lock()
+            .unwrap()
+            .insert(machine.to_string(), n);
     }
 
     /// Signed calls from phones so far.
@@ -355,6 +462,19 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
             Err(_) => return err(413, "too_large"),
         }
     };
+    let maintenance = *app.maintenance.lock().unwrap();
+    if let Some(secs) = maintenance {
+        app.maintenance_calls
+            .lock()
+            .unwrap()
+            .push((now_ms(), format!("{} {path}", parts.method)));
+        let mut r = ok(503, json!({"error": "maintenance", "retryAfter": secs}));
+        r.headers_mut().insert(
+            "retry-after",
+            axum::http::HeaderValue::from_str(&secs.to_string()).expect("header"),
+        );
+        return r;
+    }
     if parts.method == Method::GET && s == ["v1", "health"] {
         return ok(
             200,
@@ -391,6 +511,20 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         }
     };
     let m = parts.method.clone();
+    {
+        let mut w = app.watched.lock().unwrap();
+        let mut answer = None;
+        for r in w
+            .iter_mut()
+            .filter(|r| r.method == m.as_str() && path.contains(&r.part))
+        {
+            r.calls += 1;
+            answer = answer.or_else(|| r.answer.clone());
+        }
+        if let Some((status, v)) = answer {
+            return ok(status, v);
+        }
+    }
 
     // GET /v1/machines/{m}
     if m == Method::GET && s.len() == 3 && s[0] == "v1" && s[1] == "machines" {
@@ -504,6 +638,16 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
             ok(200, json!({"machines": n}))
         }
         (Method::GET, ["wait"]) if !is_phone && ws => {
+            let open = {
+                let g = app.inner.lock().unwrap();
+                g.phones
+                    .get(&phone)
+                    .map_or(0, |p| p.pending.values().filter(|r| r.machine == key).count())
+            };
+            let other = app.other_waits.lock().unwrap().get(&key).copied().unwrap_or(0);
+            if open + other >= WAITS_PER_MACHINE {
+                return err(429, "too_many_pending");
+            }
             let req = Request::from_parts(parts, Body::empty());
             let Ok(up) = WebSocketUpgrade::from_request(req, &()).await else {
                 return err(426, "websocket_required");
@@ -857,7 +1001,12 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 return err(404, "gone");
             };
             let mut v = delayed_json(id, &d, n);
-            if d.machine.as_deref() == Some(key.as_str()) && n >= d.release_at && d.cancelled.is_none() {
+            let held = app.hold_delayed.load(std::sync::atomic::Ordering::SeqCst);
+            if d.machine.as_deref() == Some(key.as_str())
+                && n >= d.release_at
+                && d.cancelled.is_none()
+                && !held
+            {
                 if let Some(s) = &d.sealed {
                     v["sealed"] = json!(s);
                     p.delayed.remove(*id);
@@ -1003,6 +1152,14 @@ async fn pump(
                 Some(Out::Close(t)) => {
                     let _ = sock.send(Message::Text(t.into())).await;
                     let _ = sock.send(Message::Close(None)).await;
+                    return;
+                }
+                Some(Out::Restart) => {
+                    let frame = axum::extract::ws::CloseFrame {
+                        code: axum::extract::ws::close_code::RESTART,
+                        reason: "".into(),
+                    };
+                    let _ = sock.send(Message::Close(Some(frame))).await;
                     return;
                 }
                 None => return,
