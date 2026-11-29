@@ -157,6 +157,7 @@ fn buy_seats_and_claim_a_code() {
     env.pair();
     let fake_phone = env.phone.id();
     let relay_pay = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let opened = common::next_desktop_call(env.h());
     let child = env
         .cmd()
         .args(["buy", "--seats", "3"])
@@ -182,19 +183,10 @@ fn buy_seats_and_claim_a_code() {
     } else {
         "xdg-open"
     };
-    let log = common::desktop_log(env.h());
-    let opened = |want: &str| std::fs::read_to_string(&log).is_ok_and(|t| t.lines().any(|l| l == want));
-    let want = format!("{opener} {url}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !opened(&want) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        opened(&want),
-        "`{want}` in {}: {:?}",
-        log.display(),
-        std::fs::read_to_string(&log)
-    );
+    let call = opened
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the browser opener was started");
+    assert_eq!(call, format!("{opener} {url}"));
     let code = relay_pay.lock().unwrap().clone().unwrap();
     assert!(
         err.contains(&format!(

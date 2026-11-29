@@ -35,6 +35,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `zbus` 6 instead of `keyring` 3, and desktop notifications use `zbus` 6. Items written by
   earlier versions are found and replaced as before. `Cargo.lock` has 30 fewer crates.
 - The relay connection uses `tokio-tungstenite` 0.30.
+- sealctl-core uses `curve25519-dalek` 5.1.0, which fixes RUSTSEC-2026-0620 (its AVX-512
+  backend, which sealctl's builds don't use).
+- Supply chain: `cargo vet` covers every crate sealctl-core depends on through trusted
+  publishers and audits instead of exemptions. The audits were written by an AI agent and are
+  not human audits.
 
 ### Fixed
 

@@ -97,6 +97,8 @@ SPEC disagree, say so and fix one of them in the pull request; don't silently pi
   fixtures, commits or pull requests. The staging relay's hostname is private: write
   `https://<relay>` instead. Examples use `dev@mbp.example.com` style names. Public contact is
   `support@sealctl.com`.
+- Public crates.io publisher names that `cargo vet` writes into supply-chain/ comments are fine;
+  the rule covers the owner's and users' personal data.
 - Never read, print or copy secret values (tokens, keys, `.env` contents, the 24 words).
 
 ## Security wording
