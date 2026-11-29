@@ -32,6 +32,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   earlier versions are found and replaced as before. `Cargo.lock` has 30 fewer crates.
 - Release tarballs are reproducible: the same commit builds the same `.tar.gz`, byte for byte,
   in any folder (`scripts/build-release.sh`, `scripts/package.sh`), and CI checks it.
+- `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620) for sealctl-core's X25519 and Ed25519. The
+  release binaries are built without the AVX-512 backend that the advisory is about.
 
 ## 0.7.2 - 2026-11-27
 

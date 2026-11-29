@@ -37,6 +37,12 @@ criteria = "safe-to-deploy"
 version = "5.0.0"
 notes = "5.0.0 reviewed by an AI agent (Claude) on 2026-11-27: build.rs reads CARGO_CFG_* variables and runs rustc --version (rustc_version) to pick the backend and word-size cfgs, nothing else; no_std, no file, network, process or FFI access; unsafe is register-only core::arch intrinsics in the x86_64 AVX2 and AVX-512 IFMA backends (plus two const array-to-__m256i transmutes), reached only through backend.rs after a cpufeatures runtime check, and one repr(transparent) basepoint-table reference cast; arithmetic and constant tables not checked; not a cryptographic review, not a human audit."
 
+[[audits.curve25519-dalek]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-deploy"
+delta = "5.0.0 -> 5.1.0"
+notes = "5.0.0 -> 5.1.0 diff (fix release for RUSTSEC-2026-0620) reviewed by an AI agent (Claude) on 2026-11-29: build.rs unchanged; no new runtime dependencies (hex-literal is a new dev-dependency only); no new unsafe blocks; the new vartime_triple_base SIMD module uses the same unsafe_target_feature_specialize pattern as vartime_double_base and is reached only through backend.rs after the existing cpufeatures runtime check; the IFMA negate_lazy bias moves from 16p to 32p (computed by a new const fn p_times), the serial square is refactored into square_limbs, new HalfWidthScalar, CompressedEdwardsY::decompress_rfc8032 and decompress_nist_full, vartime_triple_scalar_mul_basepoint and precomputed basepoint tables, all safe Rust; LICENSE adds a copyright line; AGENTS.md and documentation; no file, network, process or environment access; arithmetic and constant tables not checked; not a cryptographic review, not a human audit."
+
 [[audits.curve25519-dalek-derive]]
 who = "AI agent (Claude) for sealctl <support@sealctl.com>"
 criteria = "safe-to-deploy"
