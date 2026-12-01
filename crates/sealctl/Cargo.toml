@@ -43,7 +43,7 @@ signal-hook = "0.4"
 qrcode = { version = "0.15", default-features = false }
 jiff = "0.2"
 command-fds = "0.3"
-nix = { version = "0.31", default-features = false, features = ["fs", "user", "resource", "socket", "term", "process", "signal"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "user", "resource", "socket", "term", "process", "signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # proc_pidinfo, proc_pidpath and KERN_PROCARGS2: who started a credential helper
@@ -72,7 +72,7 @@ tempfile = "3"
 # paused time for the daemon's timer tests
 tokio = { workspace = true, features = ["test-util"] }
 sealctl-fakerelay = { path = "../sealctl-fakerelay" }
-nix = { version = "0.31", default-features = false, features = ["term", "fs"] }
+nix = { version = "0.32", default-features = false, features = ["term", "fs"] }
 ssh-key = { version = "0.6", default-features = false, features = ["std", "ed25519"] }
 
 # ---- Linux packages (built on CI: cargo deb / cargo generate-rpm) ----
