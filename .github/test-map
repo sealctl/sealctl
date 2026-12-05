@@ -58,10 +58,12 @@ crates/sealctl/src/status.rs                all
 # ---- crates/sealctl/src: modules with their own suites -----------------------------------------
 # the session daemon: every key request passes through it; scan, stores and seal_from use it
 # only to fetch keys. One line per file, so a new file in daemon/ runs everything.
-crates/sealctl/src/daemon/mod.rs            daemon session secrets volumes long_ops unseal migrate pairing leak
+crates/sealctl/src/daemon/mod.rs            daemon session secrets volumes long_ops unseal migrate pairing leak files
 crates/sealctl/src/daemon/client.rs         daemon session secrets volumes long_ops unseal migrate pairing leak
 crates/sealctl/src/daemon/channel.rs        daemon session secrets volumes long_ops unseal migrate pairing leak
 crates/sealctl/src/daemon/session.rs        daemon session secrets
+# serving secret files: the pipes, the readers, their approval
+crates/sealctl/src/daemon/files.rs          files daemon
 # unit-test seams and timing tests, compiled only for `cargo test` (unit:sealctl covers them)
 crates/sealctl/src/daemon/testing.rs        none
 crates/sealctl/src/daemon/timing_tests.rs   none
@@ -83,7 +85,9 @@ crates/sealctl/src/scan.rs                  scan long_ops project
 # SSH agent, git signing and credentials, the caller chain of credential helpers
 crates/sealctl/src/ssh.rs                   session secrets stores seal_from unseal daemon
 crates/sealctl/src/git.rs                   session secrets
-crates/sealctl/src/caller.rs                session secrets daemon
+crates/sealctl/src/caller.rs                session secrets daemon files
+# secret files: files.toml, the catalogue, the reader check, `sealctl file`
+crates/sealctl/src/files/**                 files
 crates/sealctl/src/licence.rs               session pairing
 # desktop notifications while a request waits for the phone
 crates/sealctl/src/desktop.rs               daemon session secrets
@@ -102,6 +106,7 @@ crates/sealctl/src/seal/handback.rs         fuzz
 
 # ---- integration tests: the file itself ------------------------------------------------------
 crates/sealctl/tests/daemon.rs              daemon
+crates/sealctl/tests/files.rs               files
 crates/sealctl/tests/leak.rs                leak
 crates/sealctl/tests/long_ops.rs            long_ops
 crates/sealctl/tests/migrate.rs             migrate

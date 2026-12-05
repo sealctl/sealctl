@@ -17,7 +17,7 @@ spec.loader.exec_module(sel)
 CRATES = sel.workspace()
 RULES = sel.load_map()
 ALL_IT = {"daemon", "leak", "long_ops", "migrate", "pairing", "project", "recover", "scan", "seal_from",
-          "secrets", "session", "stores", "unseal", "volumes"}
+          "secrets", "session", "stores", "unseal", "volumes", "files"}
 
 
 def run(*files, reason=None):
@@ -52,7 +52,7 @@ class Examples(unittest.TestCase):
     def test_daemon_change_runs_its_suites_and_fuzz(self):
         r = run("crates/sealctl/src/daemon/mod.rs")
         self.assertEqual(set(r["it"]), {"daemon", "session", "secrets", "volumes", "long_ops", "unseal",
-                                        "migrate", "pairing", "leak"})
+                                        "migrate", "pairing", "leak", "files"})
         self.assertTrue(r["fuzz"])
 
     def test_agent_change(self):

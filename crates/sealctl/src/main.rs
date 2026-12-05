@@ -118,6 +118,9 @@ enum Cmd {
     /// Git commit signing and credentials.
     #[command(subcommand)]
     Git(GitCmd),
+    /// Secret files: a credential a tool reads from a path, served from a pipe after approval.
+    #[command(subcommand)]
+    File(FileCmd),
     /// (internal) AWS credential_process helper.
     #[command(subcommand, hide = true)]
     Aws(AwsCmd),
@@ -342,6 +345,60 @@ enum GitCmd {
     SshKeygen {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FileCmd {
+    /// Seal a file a tool reads its credential from, and serve it at the same path.
+    Import {
+        path: PathBuf,
+        /// The secret's name (default from the catalogue, else file/<path>).
+        #[arg(long)]
+        secret: Option<String>,
+        /// A program that may read it (its name or path); repeatable.
+        #[arg(long = "reader", value_name = "PROGRAM")]
+        readers: Vec<String>,
+        /// Any program may read it, outside an AI agent.
+        #[arg(long)]
+        any_reader: bool,
+        /// Ask the phone on every read.
+        #[arg(long)]
+        every_use: bool,
+    },
+    /// Serve a stored secret at a path.
+    Serve {
+        path: PathBuf,
+        #[arg(long)]
+        secret: String,
+        /// A program that may read it (its name or path); repeatable.
+        #[arg(long = "reader", value_name = "PROGRAM")]
+        readers: Vec<String>,
+        /// Any program may read it, outside an AI agent.
+        #[arg(long)]
+        any_reader: bool,
+        /// Ask the phone on every read (the secret must have its own approval).
+        #[arg(long)]
+        every_use: bool,
+    },
+    /// Served paths: secret, readers, approval, state, last read.
+    #[command(alias = "list")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop serving a path and write the value back as a plain file.
+    Stop {
+        path: PathBuf,
+        /// Leave the tool without the file; the secret stays in the store.
+        #[arg(long)]
+        keep_secret: bool,
+    },
+    /// Let a tool write a new credential file, then seal it in place of the old one.
+    Renew {
+        path: PathBuf,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
 }
 
@@ -707,6 +764,39 @@ fn run(cli: Cli) -> Result<i32> {
             GitCmd::Credentials { host, undo } => git::credentials(&host, undo).map(|_| 0),
             GitCmd::Credential { action } => git::credential(&action).map(|_| 0),
             GitCmd::SshKeygen { args } => git::ssh_keygen_shim(&args).map(|_| 0),
+        },
+        Cmd::File(c) => match c {
+            FileCmd::Import {
+                path,
+                secret,
+                readers,
+                any_reader,
+                every_use,
+            } => sealctl::files::cmd::import(sealctl::files::cmd::Opts {
+                path,
+                secret,
+                readers,
+                any_reader,
+                every_use,
+            })
+            .map(|_| 0),
+            FileCmd::Serve {
+                path,
+                secret,
+                readers,
+                any_reader,
+                every_use,
+            } => sealctl::files::cmd::serve(sealctl::files::cmd::Opts {
+                path,
+                secret: Some(secret),
+                readers,
+                any_reader,
+                every_use,
+            })
+            .map(|_| 0),
+            FileCmd::Ls { json } => sealctl::files::cmd::ls(json).map(|_| 0),
+            FileCmd::Stop { path, keep_secret } => sealctl::files::cmd::stop(&path, keep_secret).map(|_| 0),
+            FileCmd::Renew { path, command } => sealctl::files::cmd::renew(&path, &command),
         },
         Cmd::Aws(AwsCmd::Credentials { profile }) => cli::aws_credentials(&profile).map(|_| 0),
         Cmd::Volume(c) => match c {

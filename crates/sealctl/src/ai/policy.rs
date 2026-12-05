@@ -229,6 +229,7 @@ fn denied_verb(verb: &str, sub: Option<&str>) -> Option<&'static str> {
         | ("secret", Some("import-env"))
         | ("project", Some("trust"))
         | ("volume" | "ssh", Some("import")) => Some(USER_ONLY),
+        ("file", Some("stop" | "renew")) => Some(FILE_USER_ONLY),
         _ => None,
     }
 }
@@ -1360,8 +1361,21 @@ fn sealctl_args(args: &[String], depth: usize, budget: &mut usize, signs: bool) 
     {
         return Some(SIGNING_OFF);
     }
+    // secret files (SPEC 28.2): stopping or renewing a served path, and letting any program read
+    // one, are the user's
+    if positional.first() == Some(&"file")
+        && matches!(positional.get(1).copied(), Some("import" | "serve"))
+        && args
+            .iter()
+            .take_while(|w| *w != "--")
+            .any(|w| w == "--any-reader")
+    {
+        return Some(FILE_USER_ONLY);
+    }
     denied_verb(positional.first()?, positional.get(1).copied())
 }
+
+const FILE_USER_ONLY: &str = "only the user changes which programs read a secret file or stops serving it. Tell the user the command to run.";
 
 /// A shell command, without knowing the working directory.
 pub fn bash(command: &str) -> Option<String> {
@@ -2061,6 +2075,11 @@ mod tests {
             "sealctl ssh ls",
             "sealctl git setup",
             "command -v sealctl",
+            // moving a credential into sealctl with listed readers, and listing, are fine
+            "sealctl file import ~/.cloudflared/cert.pem",
+            "sealctl file import ~/.netrc --reader curl --reader git-remote-https",
+            "sealctl file ls",
+            "sealctl run -e K=file/stop -- ./x --any-reader",
         ] {
             assert!(bash(c).is_none(), "should allow: {c}: {:?}", bash(c));
         }
@@ -2113,6 +2132,12 @@ mod tests {
             "sealctl ssh import ~/.ssh/id_ed25519",
             "sealctl project trust",
             "cd repo && sealctl project trust .sealctl.toml",
+            "sealctl file stop ~/.cloudflared/cert.pem",
+            "sealctl file stop ~/.netrc --keep-secret",
+            "sealctl file renew ~/.cloudflared/cert.pem -- cloudflared tunnel login",
+            "sealctl file import ~/.netrc --any-reader",
+            "sealctl file serve ~/.netrc --secret file/netrc --any-reader",
+            "sh -c 'sealctl file import ~/.x --reader a --any-reader'",
         ] {
             assert!(bash(c).is_some(), "should deny: {c}");
         }

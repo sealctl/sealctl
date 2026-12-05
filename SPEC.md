@@ -246,6 +246,7 @@ notifications = false                    # no desktop notifications (5.2, 6.6); 
 | A volume | `Open volume safe` |
 | A backup | `Back up safe` |
 | Secrets | `Use git/github.com`, `Use 2 secrets for npm test` (with `sealctl run`: the program, and its first word only when that is a common subcommand such as `test` or `build`; nothing else of the command line, which may hold values) |
+| A secret file (28.2) | `Give ~/.cloudflared/cert.pem to cloudflared tunnel list` (the reader trimmed as in 28.2) |
 | The session alone | `Open sealctl` |
 
 For the SSH agent the text comes from the program that connected, which the daemon does not verify: code running as the user can start `ssh-keygen` or `ssh` with arguments of its choosing. The notification only says to look at the phone; the phone's card, made from the request itself, is what is approved (`docs/threat-model.md`).
@@ -311,7 +312,7 @@ One daemon per user holds the session: the keys, the timers, the relay connectio
 | Situation | How the daemon runs |
 | --- | --- |
 | Paired desktop or laptop | Login service installed by `sealctl pair`: launchd `com.sealctl.daemon` (`RunAtLoad`, `KeepAlive`) or systemd user unit `sealctl.service` (`Restart=on-failure`). Runs `sealctl daemon` |
-| Service missing (containers, dev boxes without a user systemd) | The CLI starts `sealctl daemon --spawned` detached (`setsid`, stdio to `/dev/null`). It exits after 10 minutes Locked with no client, no request waiting for the phone and no lock running its backups |
+| Service missing (containers, dev boxes without a user systemd) | The CLI starts `sealctl daemon --spawned` detached (`setsid`, stdio to `/dev/null`). It exits after 10 minutes Locked with no client, no request waiting for the phone, no lock running its backups and no secret file served (28.2) |
 | `SEALCTL_NO_DAEMON=1` (CI runners) | No daemon. Each command asks the phone itself; keys live as long as that process. No Open session, no SSH agent |
 
 - Any exit locks first (SPEC 6.5), whether asked over the socket, by a version mismatch, by Ctrl-C, or by SIGTERM from the service manager (logout, `launchctl bootout`, `systemctl stop`), and waits for a lock still running. Once an exit begins, no session opens (a request that still reaches the daemon, such as an SSH signature, is refused) and on-lock backups still running stop, so the unmount and the last status come within the service's stop timeout: 60 seconds (launchd `ExitTimeOut`, systemd `TimeoutStopSec` with `KillMode=mixed`, so the daemon stops its own restic).
@@ -531,7 +532,8 @@ Unpaid · sealctl buy
   "month": {"keysUsed": 214, "declined": 0, "valuesGivenOut": 0},
   "licence": "unpaid",
   "until": null,
-  "daemon": "running"
+  "daemon": "running",
+  "notServed": [{"path": "~/.cloudflared/cert.pem", "reason": "daemon not running"}]
 }
 ```
 
@@ -668,7 +670,7 @@ The `ai` module installs a skill, hooks and deny rules per agent (docs/ai-agents
 - **Claude Code hooks** in `~/.claude/settings.json` (events `UserPromptSubmit`, `PreToolUse` for `Bash|Write|Edit|MultiEdit|Read|Grep|NotebookEdit`, `SessionStart`), command `<stable sealctl path> hook claude`, timeout 15 s.
 - **Denials** (all agents with hooks, and Claude Code `permissions.deny`):
   - reading anything under the store folder, `*.sealed`, `machine.json`, `~/.local/state/sealctl/`;
-  - `sealctl secret get`, `sealctl recover`, `sealctl aws credentials`, `sealctl git credential`, the `seal` aliases (`sealctl secret import-env`, `sealctl volume import`, `sealctl ssh import`), `sealctl buy`, `sealctl unpair`, `sealctl seal`, `sealctl unseal`, `sealctl project trust`;
+  - `sealctl secret get`, `sealctl recover`, `sealctl aws credentials`, `sealctl git credential`, the `seal` aliases (`sealctl secret import-env`, `sealctl volume import`, `sealctl ssh import`), `sealctl buy`, `sealctl unpair`, `sealctl seal`, `sealctl unseal`, `sealctl project trust`, `sealctl file stop`, `sealctl file renew`, and `sealctl file import` or `file serve` with `--any-reader` (28.2);
   - `git credential fill` and `git credential-<helper> get`, which print a stored token;
   - setting or removing the agent variables (`SEALCTL_AGENT=0 …`, `unset CLAUDECODE`, `env -u …`);
   - where git signs through sealctl (the `sealctl git setup` shim exists; elsewhere nothing here is denied, since the user may not sign at all), turning commit or tag signing off or pointing it away from sealctl, with the reason `turning off or redirecting git signing would skip the phone; only the user changes it. Commit as usual: the phone request is the approval.`: `git -c` or `--config-env` before the subcommand setting `commit.gpgsign` or `tag.gpgsign` to anything but true (`false`, `no`, `off`, `0`, empty; keys in any case), `gpg.format` to anything but `ssh`, or `gpg.ssh.program` or `user.signingkey` at all; `--no-gpg-sign` on any subcommand and `git tag --no-sign` (also abbreviated, as git accepts); `git config` in any scope or `--file` setting those keys the same way, `--unset`/`--unset-all` or `git config unset` of them, removing or renaming the sections `commit`, `tag`, `gpg`, `gpg.ssh` or `user`, and `--edit`; an alias whose value turns signing off; `GIT_CONFIG_KEY_<n>` naming one of those keys (read with its `GIT_CONFIG_VALUE_<n>` when set alongside) or `GIT_CONFIG_PARAMETERS` naming one, as assignments, `env`, `export` or `setenv`; and `sealctl git setup --undo`. Reading config (`git config --get`, `-l`, `get`, `list`, a key alone), `git commit -S`, `git tag -s`, `git log --show-signature`, other `-c` settings and setting the keys to sealctl's values are allowed. Matched like the sealctl subcommands below, through wrappers, `sh -c`, `eval` and `$(…)`;
@@ -1336,13 +1338,13 @@ For a tool that reads its credential from a path and has no helper hook. The dae
 
 | Command | Does |
 | --- | --- |
-| `sealctl file import <path> [--secret <name>] [--reader <program>]... [--any-reader] [--every-use]` | Seals the file's bytes as `<name>` (default from the catalogue, else `file/<path under home, / as ->`), reads it back, overwrites the file with zeros, removes it and serves the path. Refuses a symlink, a file not owned by the user, a file over 64 KiB, and a path in a folder that others can write. A catalogue path needs no `--reader`; any other needs `--reader` or `--any-reader` |
-| `sealctl file serve <path> --secret <name> [--reader …]... [--any-reader] [--every-use]` | Serves an existing secret at `<path>`, which must not exist (or already be sealctl's pipe). Refuses a regular file there: `file import` it instead |
-| `sealctl file ls` | Path, secret, readers, approval, state (`serving`, `daemon not running`, `replaced`), last read and by what |
-| `sealctl file stop <path> [--keep-secret]` | Stops serving and removes the pipe; asks the phone, then writes the value back as a regular 0600 file, unless `--keep-secret` (the tool then has no file). Refused inside an agent |
+| `sealctl file import <path> [--secret <name>] [--reader <program>]... [--any-reader] [--every-use]` | Seals the file's bytes as `<name>` (default from the catalogue, else `file/<path under home, / as ->` with leading dots dropped: `~/.netrc` → `file/netrc`; `--every-use` or the catalogue's every use seals it with its own approval), reads it back, overwrites the file with zeros, removes it and serves the path. Refuses a symlink, a file not owned by the user, a file over 64 KiB, and a path in a folder that others can write. A secret of the default name, or the one the path served before, is replaced; an existing one named with `--secret` is refused. A catalogue path needs no `--reader`; any other needs `--reader` or `--any-reader` |
+| `sealctl file serve <path> --secret <name> [--reader …]... [--any-reader] [--every-use]` | Serves an existing secret at `<path>`, which must not exist (or already be sealctl's pipe). Refuses a regular file there: `file import` it instead. The approval is the secret's: `--every-use` needs a secret with its own approval (`creds protect` switches one) |
+| `sealctl file ls [--json]` | Path, secret, readers, approval, state (`serving`, `daemon not running`, `replaced`, `removed`), last read and by what, and the last refusal and why when it came after |
+| `sealctl file stop <path> [--keep-secret]` | Stops serving and removes the pipe; gets the value as a use of the secret (28.1: an Open session needs no tap, Locked opens it, every use asks), then writes it back as a regular 0600 file in place of the pipe, unless `--keep-secret` (the tool then has no file). Refused inside an agent |
 | `sealctl file renew <path> -- <command>` | For a tool that writes its credential file (`cloudflared tunnel login`): stops serving, runs the command, seals the file it wrote in place of the secret, removes it and serves again. When the command writes nothing, the old secret is served again. Refused inside an agent |
 
-Served paths are listed in `files.toml` (0600) in the config folder: path, secret, readers, approval. It is machine configuration, not part of recovery: the values are store secrets, and on a new machine `file serve` puts each path back. The daemon serves them in every state, Open or Locked.
+Served paths are listed in `files.toml` (0600) in the config folder: path, secret, readers, approval. It is machine configuration, not part of recovery: the values are store secrets, and on a new machine `file serve` puts each path back. The daemon serves them in every state, Open or Locked. When it starts serving a path (daemon start, `file import`, `file serve`, `file renew`), it makes the pipe where nothing is.
 
 **Generated values.** A path can also serve a value the daemon makes at each read instead of a stored one: the gcloud access token (28.7). Its `files.toml` entry names the stored secret it is made from (`gcloud/<name>`), which is what the approval and `creds ls` show; the generated value lives only in daemon memory for its lifetime.
 
@@ -1350,18 +1352,19 @@ Served paths are listed in `files.toml` (0600) in the config folder: path, secre
 
 - The daemon creates the pipe 0600, owned by the user, in place of the file. One thread per path blocks in `open(O_WRONLY)`, which returns when a program opens the path to read. Nothing happens, and nothing reaches the phone, until a program opens it.
 - It finds the reader: the user's processes that hold this pipe open (macOS `proc_pidinfo` with `PROC_PIDLISTFDS` and the file's vnode; Linux `/proc/<pid>/fd`). More than one, or none: no value.
-- The reader must be on the path's list, judged by the executable (`proc_pidpath`, `/proc/<pid>/exe`) as in 10.6; an interpreter counts only with the listed script (`python … /twine`). `--any-reader` lets any program read the path outside an agent; a reader with an agent among its parent processes must be on the list in every case. `cat`, `cp` or an editor run by an agent never get the value.
+- The reader must be on the path's list, judged by the executable (`proc_pidpath`, `/proc/<pid>/exe`) as in 10.6; an interpreter counts only with the listed script (`python … /twine`). `--any-reader` lets any program read the path outside an agent; a reader with an agent among its parent processes must be on the list in every case. The agent is found as for the SSH agent's caller: the reader's environment (Linux; `SEALCTL_AGENT=0` there turns detection off, as for the helpers in 10.6), or a known agent program among the reader and its parents. `cat`, `cp` or an editor run by an agent never get the value.
 - Approval as a secret use (28.1). The card shows the reader, trimmed, as a hint (unverified), and the path. Trimmed means the executable's name and its first words up to the first one starting with `-` or holding `=`, `/`, `:` or `@`, at most three words (`cloudflared tunnel list`, `twine upload`, `curl`). Flags and their values are never shown. The notification and the usage log carry the same trimmed text.
 - On approval it checks again that the same single process (pid and start time) holds the pipe, writes the value and closes. The reader gets the value, then end of file.
 - When the reader is not allowed, the phone declines or does not answer in time, or the check fails, it closes without writing. The reader reads an empty file and fails as it would with a broken file. A desktop notification says why (`sealctl did not give ~/.cloudflared/cert.pem to cat: not a reader of this file`), and the usage log records it.
-- For a secret approved per session, the same process opening the path again within 10 seconds (pid and start time) is served without a new request, for tools that read a file twice; the read is logged like any other. An every-use secret asks on every open.
-- Limits: one phone request at a time per path, other readers meanwhile get end of file; after a decline, the same executable gets end of file for 60 seconds without a request; at most 6 requests per path in 10 minutes.
+- Before the path is opened for the next reader, the daemon waits until no program holds the pipe, so each reader reads its end of file (a new writer would take it away). On macOS a reader woken in `open` can miss it and wait in `read`; a reader still there after a second gets it from the daemon opening and closing the pipe for writing.
+- For a secret approved per session, the same process opening the path again within 10 seconds (pid and start time, no lock since) is served without a new request, for tools that read a file twice; the read is logged like any other. An every-use secret asks on every open.
+- Limits: one phone request at a time per path; a program that opens the path meanwhile shares the pipe with the reader waiting, so the check before writing fails and both get end of file; after a decline, the same executable (the script, for an interpreter) gets end of file for 60 seconds without a request; at most 6 requests per path in 10 minutes.
 
 **When things go wrong.**
 
 - Daemon not running: a reader waits in `open` until it is back (launchd and systemd restart it). `sealctl status` says `~/.cloudflared/cert.pem: not served (daemon not running)`.
-- The pipe deleted or replaced by a regular file (a tool's own login): the daemon checks each path before serving and every 60 seconds, stops serving that path, notifies (`~/.cloudflared/cert.pem was replaced by a plain file; sealctl stopped serving it. Run: sealctl file import ~/.cloudflared/cert.pem`), and `scan` reports the plain file.
-- A program opening the path to write waits, as no one reads; `file renew` is the way to let a tool write a new credential. `file ls` says so next to each path.
+- The pipe deleted or replaced by a regular file (a tool's own login): the daemon checks each path before serving, every 60 seconds and when `status` or `file ls` asks, stops serving that path, notifies (`~/.cloudflared/cert.pem was replaced by a plain file; sealctl stopped serving it. Run: sealctl file import ~/.cloudflared/cert.pem`; deleted: `~/.cloudflared/cert.pem was removed; sealctl stopped serving it. Run: sealctl file serve ~/.cloudflared/cert.pem --secret cloudflare/cert-pem`), and `scan` reports the plain file.
+- A program opening the path to write waits, as no one reads; `file renew` is the way to let a tool write a new credential. `file ls` says so.
 - Backups and indexers: Time Machine, Spotlight, restic and `rsync -a` skip pipes or copy them as pipes without reading; tests check each. sealctl's own backups skip served paths.
 - Values over 64 KiB are refused at import. Windows is not covered in 0.8.0.
 

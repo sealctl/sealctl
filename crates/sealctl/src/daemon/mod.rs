@@ -5,6 +5,7 @@
 
 pub mod channel;
 pub mod client;
+pub(crate) mod files;
 pub mod session;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -437,6 +438,8 @@ pub struct Daemon {
     exiting: tokio::sync::watch::Sender<bool>,
     /// The same for restic, which runs on a blocking thread.
     stop_backups: Arc<std::sync::atomic::AtomicBool>,
+    /// The secret files it serves (SPEC 28.2).
+    files: files::Served,
     #[cfg(test)]
     t: testing::Hooks,
 }
@@ -571,6 +574,7 @@ impl Daemon {
             volumes: tokio::sync::Mutex::new(()),
             exiting: tokio::sync::watch::channel(false).0,
             stop_backups: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            files: files::Served::default(),
             #[cfg(test)]
             t: testing::Hooks::default(),
         })
@@ -1824,6 +1828,8 @@ impl Daemon {
 
     /// `status`.
     pub fn status(&self) -> Value {
+        // read before the state lock: the serving threads take it too
+        let files = files::status(self);
         let mut st = self.st();
         let n = self.now();
         // past its relay record's expiry, a delayed action is done or gone
@@ -1851,6 +1857,7 @@ impl Daemon {
             "words": st.words,
             "pending": st.pending,
             "keysHeld": st.keys.len() + usize::from(st.store_key.is_some()),
+            "files": files,
         })
     }
 
@@ -2243,6 +2250,8 @@ impl Daemon {
             && st.waiting_since.is_none()
             && !lock_running
             && n.saturating_sub(st.last_client) > 10 * 60 * 1000
+            // a reader of a served path waits in `open` until a daemon serves it again
+            && !self.files.any()
     }
 
     /// Whether the daemon has begun to exit.
@@ -2328,6 +2337,18 @@ impl Daemon {
                 Ok(json!({"keys": out, "words": words}))
             }
             "store" => self.op_store(&req, &ev).await,
+            "files" => {
+                if req["reload"].as_bool().unwrap_or(false) {
+                    if self.inproc {
+                        return Err(fail(
+                            exit::ERROR,
+                            "Secret files are served by the sealctl daemon; unset SEALCTL_NO_DAEMON.",
+                        ));
+                    }
+                    files::reload(self).await?;
+                }
+                Ok(json!({"files": files::status(self)}))
+            }
             "exit" => {
                 self.begin_exit();
                 self.lock("cli", true, false).await;
@@ -2498,6 +2519,11 @@ pub fn run(spawned: bool) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
         crate::ssh::start_agent(d.clone());
+        // the secret files of files.toml (SPEC 28.2)
+        if let Err(e) = files::reload(&d).await {
+            log::warn!("secret files: {e:#}");
+        }
+        files::start_checks(&d);
         // A daemon run by its login service brings the service file an earlier version
         // installed up to date, once it serves requests, without stopping itself (SPEC 6.1).
         if !spawned {
@@ -2538,6 +2564,8 @@ pub fn run(spawned: bool) -> Result<()> {
         // mismatch included.
         drop(listener);
         let _ = std::fs::remove_file(&sock);
+        // readers waiting in `open` wait on for the next daemon
+        files::stop_all(&d).await;
         d.on_exit().await;
         let _ = std::fs::remove_file(paths::ssh_agent_socket()?);
         Ok(())
