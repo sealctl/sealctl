@@ -1327,7 +1327,7 @@ The daemon already runs all the time (section 6: launchd `com.sealctl.daemon` wi
 - **The phone sees the tool and the target.** The request item's `object` carries `kind` (`kube`, `terraform`, `docker`, `gcloud`, `cargo`, `file`) and `target`: the cluster server and context, the Terraform host, the registry host, the project, or the file path and its reader. The approval card shows "kubectl · prod-eu (api.prod.example.com)" or "cloudflared tunnel list · reads ~/.cloudflared/cert.pem". The relay is unchanged. Apps before 0.2 show the secret name, as for `sealctl run`; app 0.2 shows `kind` and `target`.
 - **Nothing written back to disk.** Helpers keep no cache and the daemon keeps file values only in memory, as for `sealctl run`. Where the tool's protocol has an expiry, the helper sets a short one, so the tool asks again rather than keeping a credential for long.
 - **`scan` finds them, `import` seals them, `unseal` hands them back.** `sealctl scan` reports each plain-text credential of the catalogue and offers to import it. Import seals the value, checks it reads back, then switches the tool over: a helper import rewrites the tool's config, keeping the original as `<file>.sealctl-before` (0600) until the next `scan` confirms the helper works, then deleting it; a secret-file import overwrites the file with zeros, removes it and puts the pipe there. `sealctl unseal` writes the plain values back (config entries, or the file as a regular 0600 file), so the tool works without sealctl, and lists each in the hand-back report (section 18). `seal --from` takes them back.
-- **Undo.** `sealctl <tool> setup --undo` and `sealctl file stop` leave the tool without the credential only when the user asks for that; otherwise they run after `unseal` of its secrets, never leaving the tool with neither by accident.
+- **Undo.** `sealctl <tool> setup --undo` and `sealctl file stop` never leave the tool with no credential: each writes the plain value back first (after a phone approval), unless `--keep-secret` says to leave the tool without it.
 - **One list.** `sealctl creds ls` shows every credential of this machine: tool, target, way (helper, file, environment), approval (session or every use), last use. Each tool's own `ls` shows the same rows for that tool.
 
 ### 28.2 Secret files
@@ -1342,17 +1342,19 @@ For a tool that reads its credential from a path and has no helper hook. The dae
 | `sealctl file stop <path> [--keep-secret]` | Stops serving and removes the pipe; asks the phone, then writes the value back as a regular 0600 file, unless `--keep-secret` (the tool then has no file). Refused inside an agent |
 | `sealctl file renew <path> -- <command>` | For a tool that writes its credential file (`cloudflared tunnel login`): stops serving, runs the command, seals the file it wrote in place of the secret, removes it and serves again. When the command writes nothing, the old secret is served again. Refused inside an agent |
 
-Served paths are listed in `files.toml` (0600) in the config folder: path, secret, readers, approval. The daemon serves them in every state, Open or Locked.
+Served paths are listed in `files.toml` (0600) in the config folder: path, secret, readers, approval. It is machine configuration, not part of recovery: the values are store secrets, and on a new machine `file serve` puts each path back. The daemon serves them in every state, Open or Locked.
+
+**Generated values.** A path can also serve a value the daemon makes at each read instead of a stored one: the gcloud access token (28.7). Its `files.toml` entry names the stored secret it is made from (`gcloud/<name>`), which is what the approval and `creds ls` show; the generated value lives only in daemon memory for its lifetime.
 
 **Serving.**
 
 - The daemon creates the pipe 0600, owned by the user, in place of the file. One thread per path blocks in `open(O_WRONLY)`, which returns when a program opens the path to read. Nothing happens, and nothing reaches the phone, until a program opens it.
 - It finds the reader: the user's processes that hold this pipe open (macOS `proc_pidinfo` with `PROC_PIDLISTFDS` and the file's vnode; Linux `/proc/<pid>/fd`). More than one, or none: no value.
 - The reader must be on the path's list, judged by the executable (`proc_pidpath`, `/proc/<pid>/exe`) as in 10.6; an interpreter counts only with the listed script (`python … /twine`). `--any-reader` lets any program read the path outside an agent; a reader with an agent among its parent processes must be on the list in every case. `cat`, `cp` or an editor run by an agent never get the value.
-- Approval as a secret use (28.1). The card shows the reader and its arguments (`cloudflared tunnel list`) as a hint, unverified, and the path.
+- Approval as a secret use (28.1). The card shows the reader, trimmed, as a hint (unverified), and the path. Trimmed means the executable's name and its first words up to the first one starting with `-` or holding `=`, `/`, `:` or `@`, at most three words (`cloudflared tunnel list`, `twine upload`, `curl`). Flags and their values are never shown. The notification and the usage log carry the same trimmed text.
 - On approval it checks again that the same single process (pid and start time) holds the pipe, writes the value and closes. The reader gets the value, then end of file.
 - When the reader is not allowed, the phone declines or does not answer in time, or the check fails, it closes without writing. The reader reads an empty file and fails as it would with a broken file. A desktop notification says why (`sealctl did not give ~/.cloudflared/cert.pem to cat: not a reader of this file`), and the usage log records it.
-- The same process opening the path again within 10 seconds (pid and start time) is served without a new request, for tools that read a file twice.
+- For a secret approved per session, the same process opening the path again within 10 seconds (pid and start time) is served without a new request, for tools that read a file twice; the read is logged like any other. An every-use secret asks on every open.
 - Limits: one phone request at a time per path, other readers meanwhile get end of file; after a decline, the same executable gets end of file for 60 seconds without a request; at most 6 requests per path in 10 minutes.
 
 **When things go wrong.**
@@ -1456,7 +1458,7 @@ gcloud keeps refresh tokens in `~/.config/gcloud` (`credentials.db`, `legacy_cre
 
 - `sealctl gcloud import` seals Application Default Credentials and service account key files as `gcloud/<name>`, and removes the files after a test token exchange works.
 - `sealctl gcloud token [--name <n>] [--scopes …]` (hidden) exchanges the sealed refresh token or service account key for an access token (OAuth 2.0 token endpoint, or a signed JWT for a service account), and prints it. It holds only the access token, for its lifetime (at most one hour), in the daemon.
-- gcloud uses it through `auth/access_token_file` and `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, which point at a secret file (28.2) in the daemon's runtime folder, served to gcloud only. Client libraries use it through an `external_account` credential with an `executable` source (`GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1`).
+- gcloud uses it through `auth/access_token_file` and `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, which point at a secret file with a generated value (28.2) in the daemon's runtime folder, served to gcloud only and approved as a use of `gcloud/<name>`. Client libraries use it through an `external_account` credential with an `executable` source (`GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1`).
 - `gke-gcloud-auth-plugin` then works through gcloud.
 - Open question: whether gcloud's own login state (`credentials.db`) can be replaced without breaking `gcloud auth` commands, or only reported. Decided by a prototype before the milestone starts.
 
