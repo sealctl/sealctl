@@ -585,7 +585,7 @@ sealctl run [-e NAME=secret]... [--no-project] -- <command> [args...]
 - Inside an AI agent nothing is asked and nothing is recorded: an agent never trusts a file, and its uses go to the phone as `agent` requests (section 9), which show the agent, repository and names.
 - stderr then lists what the program gets: `sealctl: OPENAI_API_KEY ← shop/openai-api-key` (names only).
 - Values come from the daemon (`values`, plus `own` for own-approval secrets), then the program starts with them in its environment only.
-- Masking: inside an agent or when stdout or stderr is not a terminal, the program's output passes through the masker (raw, base64, base64url, URL-encoded and hex in lower or upper case) and values print as `****`. Otherwise `exec` replaces sealctl.
+- Masking: inside an agent or when stdout or stderr is not a terminal, the program's output passes through the masker (raw, base64, base64url, URL-encoded and hex in lower or upper case) and values print as `****`. Output passes on as it arrives: only a tail that could be the start of a value waits for the next bytes, so a long-running program (a service under systemd) logs in real time. A program that buffers its own output when it is not on a terminal (Python, many C programs) still needs its own setting for that (`PYTHONUNBUFFERED=1`, `stdbuf -oL`). Otherwise `exec` replaces sealctl.
 - Never prints the ask, a price, or any text meant for an agent to pass on.
 - One use log entry per run (names, agent, repository, masked command).
 

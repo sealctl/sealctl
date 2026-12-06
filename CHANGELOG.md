@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+### Fixed
+
+- `sealctl run` passes the program's output on as it arrives: masking holds back only a tail that
+  could be the start of a value, where it held back as many bytes as the longest value (a key file:
+  kilobytes), so a service's log lines under systemd waited for later output or the exit.
+
 ## 0.7.4 - 2026-12-06
 
 ### Added
