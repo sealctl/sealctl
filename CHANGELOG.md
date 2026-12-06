@@ -23,6 +23,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 - The agent skill (`sealctl ai install`) now covers every feature an agent can use or suggest — the session, secrets, `scan`, SSH keys and signing, git and AWS credentials, volumes, boot volumes, backups, seal, unseal, recover — and says which commands the agent runs and which it hands to the user, with the exit codes to expect.
 
+### Fixed
+
+- The status `seq` in `machine.json` never goes back: a command saving an older copy of the file (a words change, a move to a new phone key) no longer sets the daemon's count back, after which the phone dropped every status as seen and showed the machine Locked while it was Open.
+
 ## 0.7.3 - 2026-11-30
 
 ### Added
