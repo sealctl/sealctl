@@ -16,7 +16,7 @@ spec.loader.exec_module(sel)
 
 CRATES = sel.workspace()
 RULES = sel.load_map()
-ALL_IT = {"daemon", "leak", "long_ops", "migrate", "pairing", "project", "recover", "scan", "seal_from",
+ALL_IT = {"boot", "daemon", "leak", "long_ops", "migrate", "pairing", "project", "recover", "scan", "seal_from",
           "secrets", "session", "stores", "unseal", "volumes", "files"}
 
 
@@ -42,17 +42,17 @@ class Examples(unittest.TestCase):
     def test_volume_change(self):
         r = run("crates/sealctl/src/volume/mod.rs", "crates/sealctl/tests/volumes.rs", "CHANGELOG.md")
         self.assertFalse(r["full"])
-        self.assertEqual(r["it"], ["long_ops", "migrate", "recover", "seal_from", "unseal", "volumes"])
+        self.assertEqual(r["it"], ["boot", "long_ops", "migrate", "recover", "seal_from", "unseal", "volumes"])
         self.assertEqual(r["unit"], ["sealctl"])
         self.assertFalse(r["fuzz"])
         self.assertEqual(r["cargo_test"], [
-            "-p sealctl --lib --bins --test long_ops --test migrate --test recover --test seal_from --test unseal"
+            "-p sealctl --lib --bins --test boot --test long_ops --test migrate --test recover --test seal_from --test unseal"
             " --test volumes"])
 
     def test_daemon_change_runs_its_suites_and_fuzz(self):
         r = run("crates/sealctl/src/daemon/mod.rs")
         self.assertEqual(set(r["it"]), {"daemon", "session", "secrets", "volumes", "long_ops", "unseal",
-                                        "migrate", "pairing", "leak", "files"})
+                                        "migrate", "pairing", "leak", "files", "boot"})
         self.assertTrue(r["fuzz"])
 
     def test_agent_change(self):

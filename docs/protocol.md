@@ -365,7 +365,7 @@ Request kinds (`why`):
 | `why` | Sent when | Level of asking | Confirmation level |
 | --- | --- | --- | --- |
 | `open` | The session is Locked and something needs a key, or `sealctl open` | Automatic or One tap, by the levels of asking | 1 |
-| `keys` | The session is Open and needs a key it does not hold: a new object, a volume opened later | Automatic while the phone is unlocked and this machine's session is Open by its last status; otherwise One tap | 1; 2 with `ctx.subject` `{"k": "machine", "n": "seal"}` (`sealctl seal` taking over an object the user already has) |
+| `keys` | The session is Open and needs a key it does not hold: a new object, a volume opened later; or a boot volume at boot (SPEC 13.1), whatever the session's state, with `ctx.subject` `{"k": "volume", "n": <name>}` | Automatic while the phone is unlocked and this machine's session is Open by its last status; otherwise One tap | 1; 2 with `ctx.subject` `{"k": "machine", "n": "seal"}` (`sealctl seal` taking over an object the user already has) |
 | `agent` | The session is Open and an agent uses a secret for the first time in a repository | Automatic when the answer is remembered; otherwise One tap | 1 |
 | `own` | An `--own-approval` secret is used | One tap, every time | 1 |
 | `rewrap` | The phone key changed: the machine asks for old and new keys of everything it holds | In the app, one machine at a time | 2 |
@@ -389,7 +389,7 @@ The machine says nothing about where it is. For the Automatic level the phone us
 | `err` | string | When `ok` is `false`: `declined`, `bad_label`, `wrong_key`, `retired_words`, `unsupported`, `phone_locked`; for levels 2 and 3 also `no_match` (the wrong number was picked), `not_near` (no proximity, below), `no_biometrics` (biometrics unavailable or locked out), `held` (this machine picked a wrong number within the last hour), `outside_plan` (a key not in the approved plan), `plan_expired` |
 | `lvl` | number | The confirmation level the phone applied; absent for level 1, as in the request |
 | `w` | string | The phone's current words fingerprint; absent in a reply sealed without the root (a denial, or agent uses without keys while the phone is locked) |
-| `grant` | string | `once`: the keys and uses are for the command that asked, then wiped; `session`: kept until the session locks; `plan`: for the approved `unseal` plan only |
+| `grant` | string | `once`: the keys and uses are for the command that asked, then wiped; `session`: kept until the session locks (for `own`: that object's key, for the same agent, from 0.7.4; earlier versions use it once); `plan`: for the approved `unseal` plan only |
 | `plan` | object | `unseal` only: `{"h", "nb", "sig"}`, the [plan signature](#plan-and-plan-signature) |
 | `part` | number | `unseal` plan sent in parts: the part acknowledged, for every part but the last |
 | `more` | bool | `unseal`: `true` when keys of the plan remain to be asked for: the keys this request asked for did not all fit in one reply, and the machine asks for the rest. Only `plan` grants split keys; any other approval that does not fit is not sent |
@@ -523,7 +523,7 @@ Status body:
 | `v`, `t` | Version, time |
 | `seq` | Increases by one with every status from this machine; the phone ignores a `seq` it has seen |
 | `state` | `{"s": "locked" \| "open" \| "waiting", "left": <idle seconds left>, "idle"?: <seconds since the last work moment>, "allow"?: <idle allowance in seconds>, "stop": <hard stop time>, "place": <place from the last open>, "busy": [<volumes still mounted after a lock, with the process holding them>]}`; each `busy` item is `{"n": <volume name>, "p": <process name>, "pid"?: <process id>}`. `idle` and `allow` come with `left` while Open, at the status's time (`left` = `allow` − `idle`); a machine from before they existed sends `left` alone, and a phone that does not know them ignores them |
-| `log` | Uses since the last acknowledged status, at most 50: `[{"t", "a", "r", "c", "n": [names], "own": bool}]` |
+| `log` | Uses since the last acknowledged status, oldest first, at most 50 and only as many as fit the sealed size (the rest come with the next status; a command too long by itself ends in `…`): `[{"t", "a", "r", "c", "n": [names], "own": bool}]` |
 | `inv` | Objects on this machine, when changed: `[{"p", "i", "w", "c", "o"}]` as in request `keys` |
 | `migrate` | Re-encryption: `{"items": [{"p", "i", "path", "s", "rw": <seconds>, "re": [<min s>, <max s>], "free": <bytes>, "done": <0 to 1>, "paused": <reason or null>}]}` |
 

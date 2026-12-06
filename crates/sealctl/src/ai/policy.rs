@@ -228,7 +228,8 @@ fn denied_verb(verb: &str, sub: Option<&str>) -> Option<&'static str> {
         ("seal" | "unseal" | "buy" | "unpair", _)
         | ("secret", Some("import-env"))
         | ("project", Some("trust"))
-        | ("volume" | "ssh", Some("import")) => Some(USER_ONLY),
+        | ("volume" | "ssh", Some("import"))
+        | ("volume", Some("boot" | "boot-open")) => Some(USER_ONLY),
         ("file", Some("stop" | "renew" | "serve")) => Some(FILE_USER_ONLY),
         _ => None,
     }
@@ -2129,6 +2130,9 @@ mod tests {
             "sealctl run -e K=a/b -- env sealctl aws credentials",
             "sealctl secret import-env .env --prefix p --delete",
             "sealctl volume import safe disk3s5",
+            "sealctl volume boot enable data",
+            "sealctl volume boot disable data",
+            "sealctl volume boot-open data",
             "sealctl ssh import ~/.ssh/id_ed25519",
             "sealctl project trust",
             "cd repo && sealctl project trust .sealctl.toml",

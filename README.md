@@ -107,7 +107,16 @@ sealctl lock                                          # back up, close volumes, 
 sealctl volume open work                              # after a lock
 ```
 
-Volumes mount when the session opens and close when it locks. The passphrase is
+On a headless Linux server, a boot volume is unlocked at every boot after a tap on your phone,
+with nobody logged in, and stays mounted across locks until you close it:
+
+```sh
+sealctl volume create data --kind luks --size 100g --path /srv-data.luks \
+  --mountpoint /srv/data --boot --owner svc:svc --mode 0750
+# services that keep data there: After=sealctl-volumes.target
+```
+
+Other volumes mount when the session opens and close when it locks. The passphrase is
 `hex(volume key)`, given to `diskutil`, `hdiutil` or `cryptsetup` on stdin only; restic gets the
 backup key on a pipe. Storage credentials are secrets `backup/<name>/<VAR>`.
 

@@ -174,7 +174,7 @@ pub fn pair(opts: PairOpts) -> Result<()> {
 
     // A daemon of the old pairing holds old keys: stop it before switching.
     crate::daemon::client::stop_running();
-    let file = MachineFile::new(&keys, &name, &origin, &phone, &phone_box)?;
+    let mut file = MachineFile::new(&keys, &name, &origin, &phone, &phone_box)?;
     file.save()?;
     let mut cfg = Config::load()?;
     if cfg.store.is_none() {

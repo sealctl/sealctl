@@ -128,11 +128,7 @@ pub fn call(mut op: Value) -> Result<Value> {
         op["notify"] = json!(silent || UNATTENDED.load(std::sync::atomic::Ordering::Relaxed));
     }
     if no_daemon() {
-        crate::machine::load()?;
-        let d = inproc()?;
-        let shown = std::sync::Mutex::new(printer());
-        let ev: Events = Arc::new(move |v| (shown.lock().unwrap_or_else(|e| e.into_inner()))(&v));
-        return rt().block_on(d.handle(op, ev));
+        return call_here(op);
     }
     crate::machine::load()?;
     let mut tries = 0;
@@ -164,6 +160,15 @@ pub fn call(mut op: Value) -> Result<Value> {
                 .to_string(),
         ));
     }
+}
+
+/// Runs `op` with the daemon code inside this process (no daemon).
+fn call_here(op: Value) -> Result<Value> {
+    crate::machine::load()?;
+    let d = inproc()?;
+    let shown = std::sync::Mutex::new(printer());
+    let ev: Events = Arc::new(move |v| (shown.lock().unwrap_or_else(|e| e.into_inner()))(&v));
+    rt().block_on(d.handle(op, ev))
 }
 
 fn exchange(mut stream: UnixStream, op: &Value) -> Result<Value> {
@@ -263,6 +268,37 @@ pub fn keys(items: &[RequestItem], subject: Option<(&str, &str)>) -> Result<(Vec
         .map(|k| {
             ObjectKey::from_b64u(k.as_str().unwrap_or(""))
                 .map_err(|_| fail(exit::ERROR, "bad key from the daemon"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((keys, a["words"].as_str().unwrap_or("").to_string()))
+}
+
+/// Keys for a boot volume at boot (SPEC 13.1): asked by this process itself with a `keys`
+/// request, never through a daemon and never opening a session.
+pub fn keys_here(
+    items: &[RequestItem],
+    subject: (&str, &str),
+    cmd: &str,
+) -> Result<(Vec<ObjectKey>, String)> {
+    let op = json!({
+        "v": 1,
+        "cli": VERSION,
+        "op": "keys",
+        "only": true,
+        "items": items,
+        "subject": {"k": subject.0, "n": subject.1},
+        "cmd": cmd,
+        "notify": false,
+    });
+    let a = call_here(op)?;
+    let keys = a["keys"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|k| {
+            ObjectKey::from_b64u(k.as_str().unwrap_or(""))
+                .map_err(|_| fail(exit::ERROR, "bad key from the phone"))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((keys, a["words"].as_str().unwrap_or("").to_string()))

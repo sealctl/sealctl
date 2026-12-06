@@ -19,7 +19,7 @@ program gets the key while the agent sees only `****`.
    * `sealctl run` replaces secret values with `****` in everything the program prints, whenever
      it runs inside an agent or its output isn't a terminal.
    * `secret get`, `recover`, `seal`, `unseal`, `buy` (its intent and feedback questions too),
-     `unpair`, `project trust`, `scan`, `migrate`, `file stop`, `file renew`, `file serve`,
+     `unpair`, `project trust`, `scan`, `migrate`, `volume boot`, `file stop`, `file renew`, `file serve`,
      `file import` with `--any-reader`, and `file import --secret` naming a stored secret
      refuse inside an agent (exit 8; detected
      by the environment variables agents set: `CLAUDECODE`, `CODEX_THREAD_ID`, `GEMINI_CLI`,

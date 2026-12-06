@@ -133,6 +133,12 @@ fn read(env: &Env, file: &Path) -> Reader {
     read_with(env, file, r#"fakereader "$F""#, false)
 }
 
+/// Every use asks: `own` requests answered "Allow once" (not "Allow for this session", which
+/// keeps the key until the lock, SPEC 6.4), the rest with a session.
+fn own_once() -> Answer {
+    Answer::ForOwn(Box::new(Answer::Once), Box::new(Answer::Session))
+}
+
 /// A paired machine, Open, with a credential file at `~/.config/tool/token` (0600 in a 0700
 /// folder) holding a random value.
 fn machine() -> (Env, PathBuf, String) {
@@ -154,7 +160,9 @@ fn import(env: &Env, path: &Path, args: &[&str]) {
     let p = path.to_str().unwrap();
     let mut a = vec!["file", "import", p];
     a.extend_from_slice(args);
-    let ((code, _, err), _) = env.with_phone(Answer::Session, || env.run(&a));
+    // `own` once: importing an every-use secret reads it back, and a session answer would keep
+    // its key for the rest of the test's session (SPEC 6.4)
+    let ((code, _, err), _) = env.with_phone(own_once(), || env.run(&a));
     assert_eq!(code, 0, "{err}");
 }
 
@@ -442,12 +450,12 @@ fn every_use_asks_on_every_read() {
     assert_eq!(ls(&env)[0]["approval"], "every use");
     // in an Open session, each read asks: twice in one process, then again in another
     let p = path.to_str().unwrap();
-    let ((_, out, _), asked) = env.with_phone(Answer::Session, || {
+    let ((_, out, _), asked) = env.with_phone(own_once(), || {
         read_with(&env, &path, &format!(r#"fakereader "$F" "{p}""#), false).wait(30)
     });
     assert_eq!(out, format!("{value}{value}"));
     assert_eq!(asked, vec!["Own", "Own"]);
-    let ((_, out, _), asked) = env.with_phone(Answer::Session, || read(&env, &path).wait(20));
+    let ((_, out, _), asked) = env.with_phone(own_once(), || read(&env, &path).wait(20));
     assert_eq!(out, value);
     assert_eq!(asked, vec!["Own"]);
 }
@@ -650,7 +658,7 @@ fn an_every_use_secret_takes_its_new_value_with_its_own_key() {
     let (env, path, value) = machine();
     import(&env, &path, &["--reader", "fakereader", "--every-use"]);
     let new = canary();
-    let ((code, _, _), asked) = env.with_phone(Answer::Session, || {
+    let ((code, _, _), asked) = env.with_phone(own_once(), || {
         let r = read_with(&env, &path, &format!(r#"printf %s {new} > "$F""#), false).wait(30);
         assert!(until(20, || sealed(&env).is_some()), "{:?}", ls(&env));
         r
@@ -659,7 +667,7 @@ fn an_every_use_secret_takes_its_new_value_with_its_own_key() {
     assert_eq!(asked, vec!["Own"]);
     let (_, out, _) = env.run(&["secret", "ls"]);
     assert!(out.contains("file/config-tool-token  own approval"), "{out}");
-    let ((_, out, _), asked) = env.with_phone(Answer::Session, || read(&env, &path).wait(20));
+    let ((_, out, _), asked) = env.with_phone(own_once(), || read(&env, &path).wait(20));
     assert_eq!(out, new);
     assert_ne!(out, value);
     assert_eq!(asked, vec!["Own"]);
@@ -1089,7 +1097,7 @@ fn cloudflared_reads_its_certificate_from_the_pipe() {
     std::fs::write(&cert, pem).unwrap();
     std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
     // the catalogue's approval: every use
-    let ((code, _, err), _) = env.with_phone(Answer::Session, || {
+    let ((code, _, err), _) = env.with_phone(own_once(), || {
         env.run(&[
             "file",
             "import",
@@ -1111,7 +1119,7 @@ fn cloudflared_reads_its_certificate_from_the_pipe() {
         )
     };
     for args in ["", r#"--origincert "$F""#] {
-        let ((_, _, err), asked) = env.with_phone(Answer::Session, || run(args).wait(60));
+        let ((_, _, err), asked) = env.with_phone(own_once(), || run(args).wait(60));
         assert!(
             err.contains(&format!("accounts/{account}/cfd_tunnel")),
             "cloudflared used the value ({args}): {err}"

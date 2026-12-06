@@ -58,8 +58,8 @@ crates/sealctl/src/status.rs                all
 # ---- crates/sealctl/src: modules with their own suites -----------------------------------------
 # the session daemon: every key request passes through it; scan, stores and seal_from use it
 # only to fetch keys. One line per file, so a new file in daemon/ runs everything.
-crates/sealctl/src/daemon/mod.rs            daemon session secrets volumes long_ops unseal migrate pairing leak files
-crates/sealctl/src/daemon/client.rs         daemon session secrets volumes long_ops unseal migrate pairing leak
+crates/sealctl/src/daemon/mod.rs            daemon session secrets volumes long_ops unseal migrate pairing leak files boot
+crates/sealctl/src/daemon/client.rs         daemon session secrets volumes long_ops unseal migrate pairing leak boot
 crates/sealctl/src/daemon/channel.rs        daemon session secrets volumes long_ops unseal migrate pairing leak
 crates/sealctl/src/daemon/session.rs        daemon session secrets
 # serving secret files: the pipes, the readers, their approval
@@ -68,7 +68,7 @@ crates/sealctl/src/daemon/files.rs          files daemon
 crates/sealctl/src/daemon/testing.rs        none
 crates/sealctl/src/daemon/timing_tests.rs   none
 # volumes (hdiutil, APFS, LUKS) and backups (restic), and the launchd/systemd services they use
-crates/sealctl/src/volume/**                volumes migrate long_ops unseal seal_from recover
+crates/sealctl/src/volume/**                volumes migrate long_ops unseal seal_from recover boot
 crates/sealctl/src/backup.rs                volumes migrate long_ops unseal seal_from daemon
 crates/sealctl/src/service.rs               volumes migrate long_ops unseal daemon
 # changing words, recovery from the words
@@ -105,6 +105,7 @@ crates/sealctl/src/seal/journal.rs          fuzz
 crates/sealctl/src/seal/handback.rs         fuzz
 
 # ---- integration tests: the file itself ------------------------------------------------------
+crates/sealctl/tests/boot.rs                boot
 crates/sealctl/tests/daemon.rs              daemon
 crates/sealctl/tests/files.rs               files
 crates/sealctl/tests/leak.rs                leak

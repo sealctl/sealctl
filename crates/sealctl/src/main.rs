@@ -429,7 +429,22 @@ enum VolumeCmd {
         /// Not mounted when the session opens.
         #[arg(long)]
         manual: bool,
+        /// Linux: unlocked at boot after an approval on the phone, kept mounted across locks.
+        #[arg(long)]
+        boot: bool,
+        /// Owner (user:group) of the mountpoint root, set after each mount.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Mode (octal, e.g. 0750) of the mountpoint root, set after each mount.
+        #[arg(long)]
+        mode: Option<String>,
     },
+    /// Boot volumes (Linux): unlocked at boot after an approval on the phone.
+    #[command(subcommand)]
+    Boot(VolumeBootCmd),
+    /// What a boot volume's system unit runs at boot.
+    #[command(hide = true, name = "boot-open")]
+    BootOpen { name: String },
     /// List volumes.
     Ls {
         #[arg(long)]
@@ -458,6 +473,22 @@ enum VolumeCmd {
         #[arg(long)]
         delete_data: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum VolumeBootCmd {
+    /// Install the system unit that unlocks the volume at boot.
+    Enable {
+        name: String,
+        /// Owner (user:group) of the mountpoint root, set after each mount.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Mode (octal, e.g. 0750) of the mountpoint root, set after each mount.
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Remove it; the volume stays mounted until `volume close`.
+    Disable { name: String },
 }
 
 #[derive(Subcommand)]
@@ -808,15 +839,28 @@ fn run(cli: Cli) -> Result<i32> {
                 path,
                 mountpoint,
                 manual,
-            } => cli::volume_create(CreateOpts {
-                name,
-                kind: kind.unwrap_or_else(Kind::default_for_os),
-                size,
-                path,
-                container,
-                mountpoint,
-                manual,
-            }),
+                boot,
+                owner,
+                mode,
+            } => cli::volume_create(
+                CreateOpts {
+                    name,
+                    kind: kind.unwrap_or_else(Kind::default_for_os),
+                    size,
+                    path,
+                    container,
+                    mountpoint,
+                    manual,
+                    owner,
+                    mode,
+                },
+                boot,
+            ),
+            VolumeCmd::Boot(VolumeBootCmd::Enable { name, owner, mode }) => {
+                sealctl::volume::boot::enable(&name, owner, mode)
+            }
+            VolumeCmd::Boot(VolumeBootCmd::Disable { name }) => sealctl::volume::boot::disable(&name),
+            VolumeCmd::BootOpen { name } => sealctl::volume::boot::boot_open(&name),
             VolumeCmd::Ls { json } => cli::volume_ls(json),
             VolumeCmd::Open { name } => cli::volume_open(&name),
             VolumeCmd::Close { name, force } => cli::volume_close(&name, force),
