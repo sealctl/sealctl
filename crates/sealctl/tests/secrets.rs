@@ -182,6 +182,45 @@ fn own_approval_asks_every_time() {
     }
 }
 
+/// "Allow for this session" on an `own` card keeps that key until the lock: the next use asks
+/// nothing; after a lock it asks again; "Allow once" asks every time (the test above).
+#[test]
+fn own_approval_allowed_for_the_session_asks_again_after_the_lock() {
+    let mut env = Env::new();
+    env.pair();
+    let value = canary();
+    let ((code, _, err), _) = env.with_phone(Answer::Session, || {
+        env.run_in(
+            &["secret", "set", "deploy/token", "--own-approval"],
+            value.as_bytes(),
+        )
+    });
+    assert_eq!(code, 0, "{err}");
+    let ((code, out, err), log) =
+        env.with_phone(Answer::Session, || env.run(&["secret", "get", "deploy/token"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, value);
+    assert_eq!(log, vec!["Own"]);
+    // kept for the session: nothing is asked (a request would be declined)
+    let ((code, out, err), log) =
+        env.with_phone(Answer::Deny, || env.run(&["secret", "get", "deploy/token"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, value);
+    assert!(log.is_empty(), "{log:?}");
+    // the lock wipes it: the session and the key are asked for again
+    let (code, _, err) = env.run(&["lock", "--no-backup"]);
+    assert_eq!(code, 0, "{err}");
+    let ((code, out, err), log) =
+        env.with_phone(Answer::Once, || env.run(&["secret", "get", "deploy/token"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, value);
+    assert_eq!(log, vec!["Open", "Own"]);
+    // a once-open session keeps nothing, and a once answer keeps nothing
+    let ((code, _, err), log) = env.with_phone(Answer::Once, || env.run(&["secret", "get", "deploy/token"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(log, vec!["Open", "Own"]);
+}
+
 #[test]
 fn no_daemon_mode() {
     let mut env = Env::new();

@@ -389,7 +389,7 @@ The machine says nothing about where it is. For the Automatic level the phone us
 | `err` | string | When `ok` is `false`: `declined`, `bad_label`, `wrong_key`, `retired_words`, `unsupported`, `phone_locked`; for levels 2 and 3 also `no_match` (the wrong number was picked), `not_near` (no proximity, below), `no_biometrics` (biometrics unavailable or locked out), `held` (this machine picked a wrong number within the last hour), `outside_plan` (a key not in the approved plan), `plan_expired` |
 | `lvl` | number | The confirmation level the phone applied; absent for level 1, as in the request |
 | `w` | string | The phone's current words fingerprint; absent in a reply sealed without the root (a denial, or agent uses without keys while the phone is locked) |
-| `grant` | string | `once`: the keys and uses are for the command that asked, then wiped; `session`: kept until the session locks; `plan`: for the approved `unseal` plan only |
+| `grant` | string | `once`: the keys and uses are for the command that asked, then wiped; `session`: kept until the session locks (for `own`: that object's key, for the same agent, from 0.7.4; earlier versions use it once); `plan`: for the approved `unseal` plan only |
 | `plan` | object | `unseal` only: `{"h", "nb", "sig"}`, the [plan signature](#plan-and-plan-signature) |
 | `part` | number | `unseal` plan sent in parts: the part acknowledged, for every part but the last |
 | `more` | bool | `unseal`: `true` when keys of the plan remain to be asked for: the keys this request asked for did not all fit in one reply, and the machine asks for the rest. Only `plan` grants split keys; any other approval that does not fit is not sent |

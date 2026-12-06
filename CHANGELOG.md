@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+### Added
+
+- "Allow for this session" on an own-approval card (with the app release that offers it): the daemon keeps that key until the lock, for the same agent, so signing commits or using that secret again asks nothing more in the session. "Allow once" still asks every time.
+
 ## 0.7.3 - 2026-11-30
 
 ### Added
