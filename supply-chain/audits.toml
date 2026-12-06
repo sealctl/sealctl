@@ -79,6 +79,12 @@ criteria = "safe-to-deploy"
 version = "0.2.191"
 notes = "0.2.191 reviewed by an AI agent (Claude) on 2026-11-27: build.rs read in full (runs $RUSTC --version, through RUSTC_WRAPPER if set, and freebsd-version or emcc only for those targets; reads environment variables and emits cfgs only, writes no files); every function body across all targets extracted and every one containing unsafe read (FD_* and CPU_* use checked indexing, CMSG_* mirror the C macros' pointer arithmetic); macros.rs read; extern declarations, types and constants scanned for anything else, not compared against platform headers; no I/O of its own; not a human audit."
 
+[[audits.pin-project-lite]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-deploy"
+delta = "0.2.17 -> 0.2.19"
+notes = "0.2.17 -> 0.2.19 diff (every earlier version yanked; fixes taiki-e/pin-project-lite#100, PinnedDrop and Drop checks that could be bypassed) reviewed by an AI agent (Claude) on 2026-12-06: no build.rs; no runtime dependencies (dev-dependency rustversion replaced by build-context); macro_rules changes only: drop-impl generation split into a helper arm, a project_replace plus PinnedDrop combination now rejected, the MustNotImplDrop check widened to unsized types; new unsafe is an empty marker trait GeneratedDrop and its empty impls, the existing Pin::new_unchecked in the generated Drop moves into a nested block unchanged; new DetectDrop helper is safe code; no file, network, process or environment access; tests and CHANGELOG; not a human audit."
+
 [[audits.r-efi]]
 who = "AI agent (Claude) for sealctl <support@sealctl.com>"
 criteria = "safe-to-deploy"
