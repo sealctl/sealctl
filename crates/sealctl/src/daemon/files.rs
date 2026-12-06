@@ -7,24 +7,41 @@
 //! single process holds the pipe, writes the value and closes it. Otherwise it closes without
 //! writing: the reader reads an empty file, and a desktop notification and the usage log say why.
 //!
-//! A thread blocked in `open` is woken by the daemon opening the pipe for reading itself (when it
-//! stops serving the path, or exits). A pipe deleted or replaced while its thread waits leaves
-//! that thread blocked on a name that no longer leads to it: it is marked stopped and ends with
-//! the daemon.
+//! A tool that writes the path gets its new credential sealed, after approval, and the pipe stays
+//! (or comes back):
+//! - a program that opens the pipe to write waits in `open`, as nobody reads. Every 2 seconds the
+//!   thread is woken and opens the pipe to read itself, without blocking: that lets such a writer
+//!   in, and the thread reads what it writes (the probe);
+//! - a plain file put in the pipe's place (a rename over it, or a delete and a create) is read
+//!   once it is still and nobody holds it, overwritten with zeros and removed, and the pipe is
+//!   made again; a pipe that was removed is made again.
+//!
+//! Either way the new value is sealed in place of the secret's once the phone approves it as a use
+//! of that secret (`op_values` with `replace`).
+//!
+//! The thread is woken (from `open`, which then returns `EINTR`) by a signal sent to it alone: by
+//! a timer every 2 seconds, by a watch on the path's folder (kqueue on macOS, inotify on Linux)
+//! when something changes there, and when the daemon stops serving the path or exits.
 
 use std::collections::VecDeque;
-use std::io::Write;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+
+// libc is a dependency on macOS only; nix re-exports it everywhere
+use nix::libc;
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use nix::errno::Errno;
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use super::{save_saved, session, Daemon, Events, ValuesReq};
+use super::{save_saved, session, Daemon, Events, NewValue, ValuesReq};
 use crate::caller;
 use crate::desktop;
 use crate::exit;
@@ -40,16 +57,23 @@ const DECLINED_QUIET_MS: u64 = 60_000;
 /// At most this many phone requests per path in [`REQUESTS_PER_MS`].
 const REQUESTS_MAX: usize = 6;
 const REQUESTS_PER_MS: u64 = 10 * 60_000;
-/// How often every served path is checked.
-const CHECK_EVERY: Duration = Duration::from_secs(60);
-/// How often values kept for a second read are wiped once their window is over.
-const WIPE_EVERY: Duration = Duration::from_secs(2);
+/// How often every served path's thread is woken: it looks at the path and lets a program
+/// waiting to write it in. Values kept for a second read are wiped as often.
+const WAKE_EVERY: Duration = Duration::from_secs(2);
 /// How long a reader may take to read the value.
 const WRITE_LIMIT: Duration = Duration::from_secs(30);
 /// How long after `open` returns the reader's descriptor may take to show.
 const FIND_LIMIT: Duration = Duration::from_secs(1);
 /// A second program opening at the same moment shows within this time.
 const SETTLE: Duration = Duration::from_millis(25);
+/// How long a program may take to write a new value into the pipe, and a plain file put in its
+/// place may take to be still and closed.
+const TAKE_LIMIT: Duration = Duration::from_secs(30);
+/// A plain file put in the pipe's place is taken in once it has not changed for this long and no
+/// program holds it.
+const STILL: Duration = Duration::from_millis(300);
+/// The signal that wakes a path's thread from `open`.
+const WAKE_SIGNAL: libc::c_int = libc::SIGUSR2;
 
 /// The served paths of this daemon.
 #[derive(Default)]
@@ -82,13 +106,33 @@ impl Served {
             }
         }
     }
+
+    /// Wakes the thread of each served path (in `folder`, or all): it looks at its path again.
+    fn wake(&self, folder: Option<&Path>) {
+        for c in lock(&self.paths).iter() {
+            if folder.is_none_or(|f| c.entry.path.parent() == Some(f)) {
+                c.wake();
+            }
+        }
+    }
+
+    /// The folders of the paths still served, each once.
+    fn folders(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = lock(&self.paths)
+            .iter()
+            .filter(|c| !c.stopped())
+            .filter_map(|c| c.entry.path.parent().map(Path::to_path_buf))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Status {
     Serving,
     Replaced,
-    Removed,
     Failed(String),
     Stopped,
 }
@@ -98,7 +142,6 @@ impl Status {
         match self {
             Status::Serving => "serving".into(),
             Status::Replaced => "replaced".into(),
-            Status::Removed => "removed".into(),
             Status::Failed(why) => why.clone(),
             Status::Stopped => "stopped".into(),
         }
@@ -126,6 +169,8 @@ struct PathState {
     last_read: Option<(u64, String)>,
     /// `(time, reader, reason)` of the last refusal.
     last_refused: Option<(u64, String, String)>,
+    /// `(time, writer)` of the last new value sealed.
+    last_sealed: Option<(u64, String)>,
 }
 
 /// One served path: its entry, its pipe and its thread.
@@ -137,6 +182,12 @@ struct Ctl {
     state: Mutex<PathState>,
     /// Signalled when the thread ends.
     done: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Set by [`Ctl::wake`]; the thread looks at the path again before it blocks in `open`.
+    woken: AtomicBool,
+    /// The thread is in (or about to enter) its blocking `open`.
+    in_open: AtomicBool,
+    /// The thread, while it runs: set by it, and cleared by it under this lock before it ends.
+    thread: Mutex<Option<libc::pthread_t>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -146,6 +197,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The wall clock, Unix ms, with the test offset (`test-clock-ahead-ms`, test-hooks builds) in it.
 fn now() -> u64 {
     crate::relay::wall_clock().0
+}
+
+/// Installs the wake signal's handler once: it does nothing, and without `SA_RESTART`, so a
+/// blocking `open` it interrupts returns `EINTR`.
+fn install_wake() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+        extern "C" fn nothing(_: libc::c_int) {}
+        let sa = SigAction::new(SigHandler::Handler(nothing), SaFlags::empty(), SigSet::empty());
+        // SAFETY: the handler does nothing, so it is async-signal-safe.
+        if let Err(e) = unsafe { sigaction(Signal::SIGUSR2, &sa) } {
+            log::warn!("secret files: the wake signal could not be set up: {e}");
+        }
+    });
 }
 
 impl Ctl {
@@ -161,8 +227,12 @@ impl Ctl {
                 window: None,
                 last_read: None,
                 last_refused: None,
+                last_sealed: None,
             }),
             done: Mutex::new(None),
+            woken: AtomicBool::new(false),
+            in_open: AtomicBool::new(false),
+            thread: Mutex::new(None),
         }
     }
 
@@ -176,6 +246,21 @@ impl Ctl {
 
     fn serving(&self) -> bool {
         !self.stopped() && lock(&self.state).status == Status::Serving
+    }
+
+    /// Makes the thread look at the path again: at once when it waits in `open` (the signal
+    /// interrupts it), else before it next blocks there.
+    fn wake(&self) {
+        self.woken.store(true, Ordering::SeqCst);
+        if self.in_open.load(Ordering::SeqCst) {
+            if let Some(t) = *lock(&self.thread) {
+                // SAFETY: `t` is this path's running thread: it clears `thread` under this lock
+                // before it ends.
+                unsafe {
+                    libc::pthread_kill(t, WAKE_SIGNAL);
+                }
+            }
+        }
     }
 
     /// Stops serving with `status`; tells the user when it was serving until now.
@@ -193,47 +278,7 @@ impl Ctl {
         }
     }
 
-    /// The path is still the pipe this thread serves; else it stops serving it and says why.
-    fn check(&self) -> Option<(u64, u64)> {
-        let pipe = *lock(&self.pipe);
-        let shown = self.shown();
-        match files::look(&self.entry.path) {
-            Ok(Found::Pipe(dev, ino)) if Some((dev, ino)) == pipe => return pipe,
-            Ok(Found::Plain(_)) => self.end(
-                Status::Replaced,
-                Some(format!(
-                    "{shown} was replaced by a plain file; sealctl stopped serving it. Run: sealctl file import {shown}"
-                )),
-            ),
-            // another pipe of this user's in its place (not one this daemon made)
-            Ok(Found::Pipe(..)) => self.end(
-                Status::Replaced,
-                Some(format!(
-                    "{shown} was replaced; sealctl stopped serving it. Run: sealctl file serve {shown} --secret {}",
-                    self.entry.secret
-                )),
-            ),
-            Ok(Found::Missing) => self.end(
-                Status::Removed,
-                Some(format!(
-                    "{shown} was removed; sealctl stopped serving it. Run: sealctl file serve {shown} --secret {}",
-                    self.entry.secret
-                )),
-            ),
-            Ok(Found::Other(what)) => self.end(
-                Status::Failed(format!("not served: it is {what}")),
-                Some(format!("{shown} is now {what}; sealctl stopped serving it.")),
-            ),
-            Err(e) => self.end(
-                Status::Failed(format!("not served: {e:#}")),
-                Some(format!("sealctl stopped serving {shown}: {e:#}")),
-            ),
-        }
-        None
-    }
-
-    /// Stops the thread: wakes it from `open` by opening the pipe for reading, and waits a
-    /// moment for it to end.
+    /// Stops the thread: wakes it until it ends, for 3 seconds at most.
     fn halt(&self) {
         self.stop.store(true, Ordering::SeqCst);
         {
@@ -243,20 +288,17 @@ impl Ctl {
             }
             s.window = None;
         }
-        let pipe = *lock(&self.pipe);
-        // only the pipe this thread waits on: never a file put in its place
-        let wake = match (pipe, files::look(&self.entry.path)) {
-            (Some(p), Ok(Found::Pipe(dev, ino))) if p == (dev, ino) => std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags((nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOFOLLOW).bits())
-                .open(&self.entry.path)
-                .ok(),
-            _ => None,
+        let Some(rx) = lock(&self.done).take() else {
+            return;
         };
-        if let Some(rx) = lock(&self.done).take() {
-            let _ = rx.recv_timeout(Duration::from_secs(3));
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            self.wake();
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
+                _ => break,
+            }
         }
-        drop(wake);
     }
 
     /// The JSON `status` and `files` answer with.
@@ -269,17 +311,26 @@ impl Ctl {
             "lastRead": s.last_read.as_ref().map(|(t, _)| session::rfc3339(*t)),
             "lastBy": s.last_read.as_ref().map(|(_, by)| by),
             "lastRefused": s.last_refused.as_ref().map(|(t, by, why)| json!({"at": session::rfc3339(*t), "by": by, "reason": why})),
+            "lastSealed": s.last_sealed.as_ref().map(|(t, by)| json!({"at": session::rfc3339(*t), "by": by})),
         })
     }
 }
 
-/// The served paths as `status` and `files` show them.
-/// Each path is checked first: one replaced or removed since the last check shows so at once.
-pub(crate) fn status(d: &Daemon) -> Vec<Value> {
-    let list: Vec<Arc<Ctl>> = lock(&d.files.paths).clone();
-    for c in list.iter().filter(|c| c.serving()) {
-        c.check();
+/// Clears the thread's handle when the thread ends, so no signal goes to a thread that is gone.
+struct ThreadGone<'a>(&'a Ctl);
+
+impl Drop for ThreadGone<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.thread) = None;
+        self.0.in_open.store(false, Ordering::SeqCst);
     }
+}
+
+/// The served paths as `status` and `files` show them. Each thread is woken first, so a path
+/// replaced or removed is looked at again at once.
+pub(crate) fn status(d: &Daemon) -> Vec<Value> {
+    d.files.wake(None);
+    let list: Vec<Arc<Ctl>> = lock(&d.files.paths).clone();
     list.iter().map(|c| c.json()).collect()
 }
 
@@ -309,13 +360,12 @@ fn reload_now(d: &Arc<Daemon>, rt: tokio::runtime::Handle) -> Result<()> {
                 (*lock(&c.pipe), files::look(&c.entry.path)),
                 (Some(p), Ok(Found::Pipe(dev, ino))) if p != (dev, ino)
             );
-        // a path that stopped by itself (replaced, removed) stays so while it still is
+        // a path that stopped by itself (a plain file left there) stays so while it still is
         let still = same
             && !moved
             && (c.serving() || {
                 let status = lock(&c.state).status.clone();
-                matches!(status, Status::Replaced | Status::Removed)
-                    && !matches!(files::look(&c.entry.path), Ok(Found::Pipe(..)))
+                status == Status::Replaced && !matches!(files::look(&c.entry.path), Ok(Found::Pipe(..)))
             });
         if still {
             keep.push(c);
@@ -333,25 +383,23 @@ fn reload_now(d: &Arc<Daemon>, rt: tokio::runtime::Handle) -> Result<()> {
     Ok(())
 }
 
-/// Starts serving `e`: its pipe (made where nothing is), then its thread.
+/// Starts serving `e`: its pipe (made where nothing is), then its thread. A plain file there (a
+/// tool wrote it while no daemon served the path) is taken in by the thread.
 fn start(d: &Arc<Daemon>, rt: &tokio::runtime::Handle, e: Entry) -> Arc<Ctl> {
+    install_wake();
     let ctl = Arc::new(Ctl::new(e));
     let path = ctl.entry.path.clone();
     let shown = ctl.shown();
     let pipe = match files::look(&path) {
-        Ok(Found::Missing) => files::make_pipe(&path).map_err(|e| exit::message_of(&e)),
-        Ok(Found::Pipe(dev, ino)) => files::check_folder(&path)
-            .map(|_| (dev, ino))
+        Ok(Found::Missing) => files::make_pipe(&path)
+            .map(Some)
             .map_err(|e| exit::message_of(&e)),
-        Ok(Found::Plain(_)) => {
-            lock(&ctl.state).status = Status::Replaced;
-            let n = format!(
-                "{shown} is a plain file; sealctl does not serve it. Run: sealctl file import {shown}"
-            );
-            log::warn!("{n}");
-            desktop::notice(&n);
-            return ctl;
-        }
+        Ok(Found::Pipe(dev, ino)) => files::check_folder(&path)
+            .map(|_| Some((dev, ino)))
+            .map_err(|e| exit::message_of(&e)),
+        Ok(Found::Plain(_)) => files::check_folder(&path)
+            .map(|_| None)
+            .map_err(|e| exit::message_of(&e)),
         Ok(Found::Other(what)) => Err(format!("it is {what}")),
         Err(e) => Err(format!("{e:#}")),
     };
@@ -365,7 +413,7 @@ fn start(d: &Arc<Daemon>, rt: &tokio::runtime::Handle, e: Entry) -> Arc<Ctl> {
             return ctl;
         }
     };
-    *lock(&ctl.pipe) = Some(pipe);
+    *lock(&ctl.pipe) = pipe;
     lock(&ctl.state).status = Status::Serving;
     let (tx, rx) = std::sync::mpsc::channel();
     *lock(&ctl.done) = Some(rx);
@@ -393,59 +441,252 @@ pub(crate) async fn stop_all(d: &Arc<Daemon>) {
     .await;
 }
 
-/// Checks every served path each minute (SPEC 28.2): one deleted or replaced by a plain file is
-/// no longer served, and the user is told.
+/// Wakes every served path's thread every 2 seconds (it looks at its path and lets a program
+/// waiting to write it in) and wipes the values kept for a second read whose window is over; and
+/// watches the folders of the served paths, waking their threads when something changes there.
 pub(crate) fn start_checks(d: &Arc<Daemon>) {
     let w = d.clone();
     tokio::spawn(async move {
-        let mut t = tokio::time::interval(WIPE_EVERY);
+        let mut t = tokio::time::interval(WAKE_EVERY);
         loop {
             t.tick().await;
             let locks = w.st().locks_begun;
             w.files.wipe_values(locks);
+            w.files.wake(None);
         }
     });
     let d = d.clone();
-    tokio::spawn(async move {
-        let mut t = tokio::time::interval(CHECK_EVERY);
-        t.tick().await;
-        loop {
-            t.tick().await;
-            let list: Vec<Arc<Ctl>> = lock(&d.files.paths).clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for c in list.iter().filter(|c| c.serving()) {
-                    c.check();
-                }
-            })
-            .await;
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("sealctl-watch".into())
+        .spawn(move || watch_folders(&d));
 }
 
-/// The thread of one path: wait for a program to open it, serve that open, wait for the program
-/// to close it, again.
+/// Watches the folders of the served paths until the daemon exits; the set is looked at again
+/// each second, so paths served later are watched too.
+fn watch_folders(d: &Daemon) {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut w: Option<watch::Watch> = None;
+    while !d.is_exiting() {
+        let now = d.files.folders();
+        if now != folders || w.is_none() {
+            folders = now;
+            w = match watch::Watch::new(&folders) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    log::debug!("secret files: no folder watch: {e}");
+                    None
+                }
+            };
+        }
+        match &w {
+            Some(w) => {
+                for i in w.wait(Duration::from_secs(1)) {
+                    if let Some(f) = folders.get(i) {
+                        d.files.wake(Some(f));
+                    }
+                }
+            }
+            None => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+/// A watch on folders: which of them changed (an entry added, removed or renamed).
+#[cfg(target_os = "macos")]
+mod watch {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use nix::fcntl::OFlag;
+    use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+    use nix::sys::stat::Mode;
+
+    pub struct Watch {
+        kq: Kqueue,
+        _dirs: Vec<OwnedFd>,
+    }
+
+    impl Watch {
+        pub fn new(folders: &[PathBuf]) -> nix::Result<Watch> {
+            let kq = Kqueue::new()?;
+            let mut dirs = Vec::new();
+            let mut changes = Vec::new();
+            for (i, f) in folders.iter().enumerate() {
+                let Ok(fd) = nix::fcntl::open(
+                    f,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                ) else {
+                    continue;
+                };
+                changes.push(KEvent::new(
+                    fd.as_raw_fd() as libc::uintptr_t,
+                    EventFilter::EVFILT_VNODE,
+                    EvFlags::EV_ADD | EvFlags::EV_CLEAR,
+                    FilterFlag::NOTE_WRITE | FilterFlag::NOTE_DELETE | FilterFlag::NOTE_RENAME,
+                    0,
+                    i as libc::intptr_t,
+                ));
+                dirs.push(fd);
+            }
+            kq.kevent(
+                &changes,
+                &mut [],
+                Some(libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }),
+            )?;
+            Ok(Watch { kq, _dirs: dirs })
+        }
+
+        /// The indexes of the folders that changed, within `limit`.
+        pub fn wait(&self, limit: Duration) -> Vec<usize> {
+            let empty = KEvent::new(
+                0,
+                EventFilter::EVFILT_VNODE,
+                EvFlags::empty(),
+                FilterFlag::empty(),
+                0,
+                0,
+            );
+            let mut events = [empty; 16];
+            let ts = libc::timespec {
+                tv_sec: limit.as_secs() as libc::time_t,
+                tv_nsec: limit.subsec_nanos() as libc::c_long,
+            };
+            match self.kq.kevent(&[], &mut events, Some(ts)) {
+                Ok(n) => events[..n].iter().map(|e| e.udata() as usize).collect(),
+                Err(_) => {
+                    std::thread::sleep(limit);
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+/// A watch on folders: which of them changed (an entry added, removed, renamed or written).
+#[cfg(target_os = "linux")]
+mod watch {
+    use std::os::fd::AsFd;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, WatchDescriptor};
+
+    pub struct Watch {
+        ino: Inotify,
+        wds: Vec<(WatchDescriptor, usize)>,
+    }
+
+    impl Watch {
+        pub fn new(folders: &[PathBuf]) -> nix::Result<Watch> {
+            let ino = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
+            let mut wds = Vec::new();
+            for (i, f) in folders.iter().enumerate() {
+                let flags = AddWatchFlags::IN_CREATE
+                    | AddWatchFlags::IN_DELETE
+                    | AddWatchFlags::IN_MOVED_TO
+                    | AddWatchFlags::IN_MOVED_FROM
+                    | AddWatchFlags::IN_CLOSE_WRITE
+                    | AddWatchFlags::IN_DELETE_SELF
+                    | AddWatchFlags::IN_MOVE_SELF;
+                if let Ok(wd) = ino.add_watch(f, flags) {
+                    wds.push((wd, i));
+                }
+            }
+            Ok(Watch { ino, wds })
+        }
+
+        /// The indexes of the folders that changed, within `limit`.
+        pub fn wait(&self, limit: Duration) -> Vec<usize> {
+            let ms = u16::try_from(limit.as_millis()).unwrap_or(u16::MAX);
+            let mut fds = [PollFd::new(self.ino.as_fd(), PollFlags::POLLIN)];
+            if !matches!(poll(&mut fds, PollTimeout::from(ms)), Ok(n) if n > 0) {
+                return Vec::new();
+            }
+            let mut out: Vec<usize> = self
+                .ino
+                .read_events()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|e| self.wds.iter().find(|(w, _)| *w == e.wd).map(|(_, i)| *i))
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        }
+    }
+}
+
+/// No folder watch: the timer alone wakes the threads.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod watch {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    pub struct Watch;
+
+    impl Watch {
+        pub fn new(_: &[PathBuf]) -> std::io::Result<Watch> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn wait(&self, limit: Duration) -> Vec<usize> {
+            std::thread::sleep(limit);
+            Vec::new()
+        }
+    }
+}
+
+/// The thread of one path: look at the path (a plain file or nothing in the pipe's place is dealt
+/// with), let a program waiting to write it in, wait for a program to open it to read, serve that
+/// open, wait for the program to close it, again.
 fn serve_path(d: &Arc<Daemon>, rt: &tokio::runtime::Handle, ctl: &Arc<Ctl>) {
     // notifications and the phone request go through the daemon's runtime
     let _rt = rt.enter();
+    // SAFETY: pthread_self has no preconditions.
+    *lock(&ctl.thread) = Some(unsafe { libc::pthread_self() });
+    let _gone = ThreadGone(ctl);
     let path = ctl.entry.path.clone();
     while !ctl.stopped() {
-        // checked before serving: still sealctl's pipe
-        let Some(pipe) = ctl.check() else { return };
-        // blocks until a program opens the path to read; never follows a link put in its place
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .open(&path);
-        let file = match file {
-            Ok(f) => f,
+        // a wake from here on is seen before the thread blocks
+        ctl.woken.store(false, Ordering::SeqCst);
+        let Some(pipe) = settle(d, rt, ctl) else { return };
+        // a program waiting to write the path: what it writes is sealed in place of the secret
+        if let Some(c) = probe(d, ctl, pipe) {
+            adopt(d, rt, ctl, c.value, c.writer, How::Writes);
+            continue;
+        }
+        ctl.in_open.store(true, Ordering::SeqCst);
+        if ctl.woken.load(Ordering::SeqCst) || ctl.stopped() {
+            ctl.in_open.store(false, Ordering::SeqCst);
+            continue;
+        }
+        // blocks until a program opens the path to read, or the thread is woken; never follows a
+        // link put in its place
+        let opened = nix::fcntl::open(
+            &path,
+            OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        );
+        ctl.in_open.store(false, Ordering::SeqCst);
+        let file = match opened {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(Errno::EINTR) => continue,
             Err(e) => {
-                if ctl.check().is_some() {
+                // the path changed (removed, replaced): looked at again; else it cannot be served
+                if matches!(files::look(&path), Ok(Found::Pipe(dev, ino)) if (dev, ino) == pipe) {
                     ctl.end(
                         Status::Failed(format!("not served: {e}")),
                         Some(format!("sealctl stopped serving {}: {e}", ctl.shown())),
                     );
+                    return;
                 }
-                return;
+                continue;
             }
         };
         if ctl.stopped() {
@@ -461,6 +702,478 @@ fn serve_path(d: &Arc<Daemon>, rt: &tokio::runtime::Handle, ctl: &Arc<Ctl>) {
         serve_one(d, rt, ctl, pipe, file);
         wait_closed(ctl, &path, pipe);
     }
+}
+
+/// The path as the thread needs it: sealctl's pipe, whose (dev, inode) it returns. A plain file
+/// in its place is taken in, a missing pipe is made again; anything else stops serving the path
+/// (`None`), and the user is told.
+fn settle(d: &Arc<Daemon>, rt: &tokio::runtime::Handle, ctl: &Arc<Ctl>) -> Option<(u64, u64)> {
+    let path = ctl.entry.path.clone();
+    let shown = ctl.shown();
+    loop {
+        if ctl.stopped() {
+            return None;
+        }
+        let pipe = *lock(&ctl.pipe);
+        match files::look(&path) {
+            Ok(Found::Pipe(dev, ino)) if pipe == Some((dev, ino)) => return pipe,
+            Ok(Found::Plain(_)) => {
+                if !take_plain(d, rt, ctl) {
+                    return None;
+                }
+            }
+            Ok(Found::Missing) => match files::make_pipe(&path) {
+                Ok(p) => {
+                    *lock(&ctl.pipe) = Some(p);
+                    if pipe.is_some() {
+                        let n = format!(
+                            "{shown} was removed; sealctl put its pipe back. To stop serving it: sealctl file stop {shown}"
+                        );
+                        log::info!("{n}");
+                        desktop::notice(&n);
+                    }
+                }
+                // something came there meanwhile: looked at again
+                Err(_) if !matches!(files::look(&path), Ok(Found::Missing)) => {}
+                Err(e) => {
+                    ctl.end(
+                        Status::Failed(format!("not served: {}", exit::message_of(&e))),
+                        Some(format!(
+                            "sealctl stopped serving {shown}: {}",
+                            exit::message_of(&e)
+                        )),
+                    );
+                    return None;
+                }
+            },
+            // another pipe of this user's in its place (not one this daemon made)
+            Ok(Found::Pipe(..)) => {
+                ctl.end(
+                    Status::Replaced,
+                    Some(format!(
+                        "{shown} was replaced; sealctl stopped serving it. Run: sealctl file serve {shown} --secret {}",
+                        ctl.entry.secret
+                    )),
+                );
+                return None;
+            }
+            Ok(Found::Other(what)) => {
+                ctl.end(
+                    Status::Failed(format!("not served: it is {what}")),
+                    Some(format!("{shown} is now {what}; sealctl stopped serving it.")),
+                );
+                return None;
+            }
+            Err(e) => {
+                ctl.end(
+                    Status::Failed(format!("not served: {e:#}")),
+                    Some(format!("sealctl stopped serving {shown}: {e:#}")),
+                );
+                return None;
+            }
+        }
+    }
+}
+
+/// A plain file a tool put in the pipe's place: once it has not changed for [`STILL`] and no
+/// program holds it, its bytes are read, it is overwritten with zeros and removed, the pipe is
+/// made again, and the bytes are sealed in place of the secret's after approval ([`adopt`]).
+/// False when the path is no longer served.
+fn take_plain(d: &Arc<Daemon>, rt: &tokio::runtime::Handle, ctl: &Arc<Ctl>) -> bool {
+    let path = ctl.entry.path.clone();
+    let shown = ctl.shown();
+    let me = std::process::id() as i32;
+    let left_alone = || {
+        format!("{shown} was replaced by a plain file; sealctl stopped serving it. Run: sealctl file import {shown}")
+    };
+    let until = Instant::now() + TAKE_LIMIT;
+    let mut seen = None;
+    let mut since = Instant::now();
+    loop {
+        if ctl.stopped() {
+            return false;
+        }
+        let m = match files::look(&path) {
+            Ok(Found::Plain(m)) => m,
+            // it changed again: looked at anew
+            _ => return true,
+        };
+        let now = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        if seen != Some(now) {
+            seen = Some(now);
+            since = Instant::now();
+        } else if since.elapsed() >= STILL && reader::holding(m.dev(), m.ino(), me).is_empty() {
+            break;
+        }
+        if Instant::now() >= until {
+            ctl.end(Status::Replaced, Some(left_alone()));
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let value = match files::read_plain(&path) {
+        Ok(v) if !v.is_empty() => v,
+        Ok(_) => {
+            ctl.end(Status::Replaced, Some(left_alone()));
+            return false;
+        }
+        Err(e) => {
+            ctl.end(
+                Status::Replaced,
+                Some(format!(
+                    "{shown} was replaced by a plain file sealctl does not take in: {}",
+                    exit::message_of(&e)
+                )),
+            );
+            return false;
+        }
+    };
+    if let Err(e) = files::zero_and_remove(&path) {
+        ctl.end(
+            Status::Replaced,
+            Some(format!(
+                "{shown} was replaced by a plain file sealctl could not remove: {}",
+                exit::message_of(&e)
+            )),
+        );
+        return false;
+    }
+    match files::make_pipe(&path) {
+        Ok(p) => *lock(&ctl.pipe) = Some(p),
+        Err(e) => {
+            // the bytes go back where they were, unless something else is there now
+            if matches!(files::look(&path), Ok(Found::Missing)) {
+                let _ = paths::write_private(&path, &value);
+            }
+            ctl.end(
+                Status::Failed(format!("not served: {}", exit::message_of(&e))),
+                Some(format!(
+                    "sealctl stopped serving {shown}: {}",
+                    exit::message_of(&e)
+                )),
+            );
+            return false;
+        }
+    }
+    adopt(d, rt, ctl, value, None, How::Replaced);
+    !ctl.stopped()
+}
+
+/// The program writing a new value, as the card, the notification and the usage log show it.
+struct Writer {
+    by: String,
+    agent: Option<&'static str>,
+    cwd: Option<PathBuf>,
+    /// The executable (the script, for an interpreter), as a decline remembers it.
+    exe: PathBuf,
+}
+
+/// What a program wrote into the pipe.
+struct Captured {
+    value: Zeroizing<Vec<u8>>,
+    writer: Option<Writer>,
+}
+
+/// The program that holds the pipe to write, if one does now.
+fn writer_of(pipe: (u64, u64), me: i32) -> Option<Writer> {
+    let pid = *reader::writers(pipe.0, pipe.1, me).first()?;
+    let chain = caller::chain(pid, 32);
+    let proc = chain.first().filter(|p| p.pid == pid)?;
+    Some(Writer {
+        by: reader::trimmed(proc),
+        agent: reader::agent_of(pid, &chain),
+        cwd: caller::cwd_of(pid),
+        exe: reader::program(proc),
+    })
+}
+
+/// Opens the pipe to read without blocking, which lets in a program waiting in `open` to write
+/// it, and reads what that program writes until it closes the pipe. `None` when no program holds
+/// the pipe to write (end of file at once), or what was written cannot be taken in (the user is
+/// told why).
+fn probe(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Option<Captured> {
+    let me = std::process::id() as i32;
+    let fd = nix::fcntl::open(
+        &ctl.entry.path,
+        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut f = std::fs::File::from(fd);
+    // only sealctl's pipe; anything else put at the path is closed untouched
+    if !f
+        .metadata()
+        .is_ok_and(|m| m.file_type().is_fifo() && (m.dev(), m.ino()) == pipe)
+    {
+        return None;
+    }
+    // room for the largest value and one read more, so the bytes never move in memory
+    let mut got = Zeroizing::new(Vec::with_capacity(files::MAX_SIZE as usize + 4096));
+    let mut buf = Zeroizing::new(vec![0u8; 4096]);
+    // A read without a writer is end of file; with one that has not written yet, it would block.
+    let first = loop {
+        match f.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            r => break r,
+        }
+    };
+    match first {
+        Ok(0) => return None,
+        Ok(n) => got.extend_from_slice(&buf[..n]),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(_) => return None,
+    }
+    // who writes, while it still holds the pipe (one that wrote and closed at once is gone)
+    let writer = writer_of(pipe, me);
+    let by = writer
+        .as_ref()
+        .map(|w| w.by.clone())
+        .unwrap_or_else(|| "a program".into());
+    let mut shared = !reader::holders(pipe.0, pipe.1, me).is_empty();
+    let until = Instant::now() + TAKE_LIMIT;
+    loop {
+        if ctl.stopped() {
+            return None;
+        }
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if got.len() + n > files::MAX_SIZE as usize {
+                    not_sealed(d, ctl, &by, writer.as_ref(), "it is over 64 KiB");
+                    return None;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= until {
+                    not_sealed(
+                        d,
+                        ctl,
+                        &by,
+                        writer.as_ref(),
+                        "it did not finish writing within 30 seconds",
+                    );
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    shared |= !reader::holders(pipe.0, pipe.1, me).is_empty();
+    if shared {
+        // a reader that opened the pipe meanwhile read part of it, or all
+        not_sealed(
+            d,
+            ctl,
+            &by,
+            writer.as_ref(),
+            "another program read it at the same time",
+        );
+        return None;
+    }
+    // opened and closed without writing: nothing new
+    if got.is_empty() {
+        return None;
+    }
+    Some(Captured { value: got, writer })
+}
+
+/// How the new value came.
+#[derive(Clone, Copy)]
+enum How {
+    /// Written into the pipe.
+    Writes,
+    /// A plain file in the pipe's place.
+    Replaced,
+}
+
+/// Seals `value` in place of the path's secret once the phone approves it as a use of that
+/// secret (`op_values` with `replace`: nothing in an Open session for a person's program, the
+/// session opens when Locked, every time for an own-approval secret, an agent use for an agent's
+/// program). Declined: the bytes are dropped and the old value is served on. Not answered, or not
+/// sealed for another reason: the bytes are written back as a plain 0600 file and the path is not
+/// served any more, so nothing is lost.
+fn adopt(
+    d: &Arc<Daemon>,
+    rt: &tokio::runtime::Handle,
+    ctl: &Arc<Ctl>,
+    value: Zeroizing<Vec<u8>>,
+    writer: Option<Writer>,
+    how: How,
+) {
+    let e = &ctl.entry;
+    let shown = ctl.shown();
+    let by = writer
+        .as_ref()
+        .map(|w| w.by.clone())
+        .unwrap_or_else(|| "a program".into());
+    let agent = writer.as_ref().and_then(|w| w.agent);
+    let cwd = writer.as_ref().and_then(|w| w.cwd.clone());
+    let verb = match how {
+        How::Writes => "writes",
+        How::Replaced => "replaced",
+    };
+    let ctx_cmd = format!("{by} · {verb} {shown}");
+    let n = now();
+    {
+        let mut s = lock(&ctl.state);
+        s.declined
+            .retain(|(_, t)| n.saturating_sub(*t) < DECLINED_QUIET_MS);
+        s.requests.retain(|t| n.saturating_sub(*t) < REQUESTS_PER_MS);
+        let quiet = writer
+            .as_ref()
+            .is_some_and(|w| s.declined.iter().any(|(x, _)| *x == w.exe));
+        let full = s.requests.len() >= REQUESTS_MAX;
+        drop(s);
+        // A decline is the person's answer; these two are limits sealctl sets, so the new value
+        // (often a rotated credential, the old one revoked) is given back, never dropped.
+        if quiet {
+            return give_back(
+                ctl,
+                &value,
+                &by,
+                "the same program was declined on your phone less than a minute ago",
+            );
+        }
+        if full {
+            return give_back(ctl, &value, &by, "6 requests in 10 minutes");
+        }
+    }
+    let asked = Arc::new(AtomicUsize::new(0));
+    let a2 = asked.clone();
+    let ev: Events = Arc::new(move |v| {
+        if v["event"] == "waiting" {
+            a2.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let repo = cwd.as_deref().and_then(crate::approve::repo_of);
+    let req = ValuesReq {
+        names: vec![e.secret.clone()],
+        agent: agent.map(str::to_owned),
+        cmd: ctx_cmd,
+        cwd: cwd
+            .as_deref()
+            .map(|c| c.display().to_string())
+            .unwrap_or_default(),
+        subject: None,
+        notify: true,
+        about: Some(desktop::About {
+            what: format!("Seal the new {shown} from {by}"),
+            verb: desktop::Verb::Use,
+            repo: repo.map(|r| r.name).filter(|r| !r.is_empty()),
+            agent: agent.map(str::to_owned),
+        }),
+        replace: Some(NewValue(value.clone())),
+    };
+    // the path being stopped withdraws the request
+    let (gone_tx, gone_rx) = tokio::sync::watch::channel(false);
+    let c2 = ctl.clone();
+    let watch = rt.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if c2.stopped() {
+                let _ = gone_tx.send(true);
+                return;
+            }
+        }
+    });
+    let r = rt.block_on(super::for_client(gone_rx, d.op_values(req, &ev)));
+    watch.abort();
+    for _ in 0..asked.load(Ordering::SeqCst) {
+        lock(&ctl.state).requests.push_back(now());
+    }
+    let err = match r {
+        Ok(_) => {
+            {
+                let mut s = lock(&ctl.state);
+                // a value kept for a second read is the old one
+                s.window = None;
+                s.last_sealed = Some((now(), by.clone()));
+            }
+            let n = format!("sealctl sealed the new {shown} as {}", e.secret);
+            log::info!("{n}");
+            desktop::notice(&n);
+            return;
+        }
+        Err(err) => err,
+    };
+    let code = exit::code_of(&err);
+    if code == exit::DECLINED {
+        if let Some(w) = &writer {
+            lock(&ctl.state).declined.push((w.exe.clone(), now()));
+        }
+        return not_sealed(
+            d,
+            ctl,
+            &by,
+            writer.as_ref(),
+            "declined on your phone; it serves the one it had",
+        );
+    }
+    if ctl.stopped() {
+        // The daemon stopped serving the path meanwhile (it exits, or `file stop` or `file
+        // renew`). Still sealctl's pipe: the new value goes back in its place as a plain file, so
+        // nothing is lost (the next daemon start takes it in again); anything else there is left.
+        let ours = matches!(files::look(&ctl.entry.path), Ok(Found::Pipe(dev, ino)) if Some((dev, ino)) == *lock(&ctl.pipe));
+        let why = if ours && paths::write_private(&ctl.entry.path, &value).is_ok() {
+            "sealctl stopped serving it; it is a plain file again"
+        } else {
+            "sealctl stopped serving it"
+        };
+        return not_sealed(d, ctl, &by, writer.as_ref(), why);
+    }
+    let why = if code == exit::NO_ANSWER {
+        "no answer on your phone".to_string()
+    } else {
+        exit::message_of(&err)
+    };
+    give_back(ctl, &value, &by, &why)
+}
+
+/// Nothing is lost: a new value that is not sealed goes back in place of the pipe as a plain
+/// 0600 file, and the path is not served any more (`file import` takes it in later).
+fn give_back(ctl: &Ctl, value: &[u8], by: &str, why: &str) {
+    let shown = ctl.shown();
+    match paths::write_private(&ctl.entry.path, value) {
+        Ok(()) => ctl.end(
+            Status::Replaced,
+            Some(format!(
+                "{shown} was not sealed: {why}. It is a plain file again and sealctl stopped serving it. Run: sealctl file import {shown}"
+            )),
+        ),
+        Err(we) => ctl.end(
+            Status::Failed(format!("not served: {}", exit::message_of(&we))),
+            Some(format!(
+                "sealctl did not seal the new {shown} from {by}: {why}; it could not write it back: {}",
+                exit::message_of(&we)
+            )),
+        ),
+    }
+}
+
+/// A new value that is not sealed: a desktop notification and the usage log say why.
+fn not_sealed(d: &Daemon, ctl: &Ctl, by: &str, writer: Option<&Writer>, why: &str) {
+    let shown = ctl.shown();
+    let text = format!("sealctl did not seal the new {shown} from {by}: {why}");
+    log::info!("{text}");
+    desktop::notice(&text);
+    let repository = repo_id(writer.and_then(|w| w.cwd.as_deref()));
+    let n = d.now();
+    let mut st = d.st();
+    st.log.push(LogEntry {
+        time: n,
+        agent: writer.and_then(|w| w.agent).map(str::to_owned),
+        repository,
+        command: crate::guard::mask_command(&format!("{by} · not sealed {shown}: {why}"))
+            .chars()
+            .take(120)
+            .collect(),
+        names: Vec::new(),
+        own: false,
+    });
+    st.status_dirty = true;
 }
 
 /// Waits until no program holds the pipe for reading any more, so that the reader that was just
@@ -481,12 +1194,14 @@ fn wait_closed(ctl: &Ctl, path: &Path, pipe: (u64, u64)) {
         pause = (pause * 2).min(Duration::from_millis(250));
         if cfg!(target_os = "macos") && since.elapsed() >= Duration::from_secs(1) {
             since = Instant::now();
-            let kick = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags((nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOFOLLOW).bits())
-                .open(path);
+            let kick = nix::fcntl::open(
+                path,
+                OFlag::O_WRONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            );
             // only this pipe; anything else put at the path is closed untouched
-            if let Ok(f) = kick {
+            if let Ok(fd) = kick {
+                let f = std::fs::File::from(fd);
                 let _same = f.metadata().is_ok_and(|m| (m.dev(), m.ino()) == pipe);
             }
         }
@@ -529,6 +1244,10 @@ const NOBODY: Who<'static> = Who {
     cwd: None,
 };
 
+/// What a reader is refused when a program writes the pipe while it reads: it shares the pipe
+/// with that writer.
+const WRITER_TOO: &str = "another program writes it at the same time";
+
 /// Serves one open of the pipe: the value to the one allowed, approved reader, or nothing.
 fn serve_one(
     d: &Arc<Daemon>,
@@ -556,6 +1275,10 @@ fn serve_one(
         agent,
         cwd: cwd.as_deref(),
     };
+    // a program that was waiting to write came in with this reader: it reads what that one writes
+    if !reader::writers(pipe.0, pipe.1, me).is_empty() {
+        return refuse(d, ctl, &who, WRITER_TOO);
+    }
     // a listed reader, or with --any-reader any program outside an agent
     if !reader::listed_in(&e.readers, proc, cwd.as_deref()) && !(e.any_reader && agent.is_none()) {
         let why = match agent {
@@ -644,6 +1367,7 @@ fn serve_one(
                     repo: repo.map(|r| r.name).filter(|r| !r.is_empty()),
                     agent: agent.map(str::to_owned),
                 }),
+                replace: None,
             };
             // the reader ending (Ctrl-C) or the path being stopped withdraws the request
             let (gone_tx, gone_rx) = tokio::sync::watch::channel(false);
@@ -692,6 +1416,9 @@ fn serve_one(
             "another program opened it meanwhile, or the reader ended",
         );
     }
+    if !reader::writers(pipe.0, pipe.1, me).is_empty() {
+        return refuse(d, ctl, &who, WRITER_TOO);
+    }
     if let Err(why) = write_value(file, &value) {
         return refuse(d, ctl, &who, why);
     }
@@ -715,7 +1442,7 @@ fn serve_one(
 /// Writes the value and closes the pipe; the reader gets the value, then end of file. A reader
 /// that does not read it within [`WRITE_LIMIT`] gets what it read so far.
 fn write_value(file: std::fs::File, value: &[u8]) -> std::result::Result<(), &'static str> {
-    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use nix::fcntl::{fcntl, FcntlArg};
     let flags = fcntl(&file, FcntlArg::F_GETFL).map_err(|_| "the pipe could not be written")?;
     fcntl(
         &file,
@@ -884,5 +1611,96 @@ mod tests {
         let value = vec![7u8; 60 * 1024];
         write_value(f, &value).unwrap();
         assert_eq!(reader.join().unwrap(), value);
+    }
+
+    /// The thread's wake: a signal to that thread alone makes its blocking `open` return EINTR.
+    #[test]
+    fn the_wake_signal_interrupts_a_blocking_open() {
+        install_wake();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p");
+        files::make_pipe(&path).unwrap();
+        let ctl = Arc::new(Ctl::new(Entry {
+            path: path.clone(),
+            secret: "s".into(),
+            readers: vec![],
+            any_reader: false,
+            every_use: false,
+        }));
+        let (c2, p2) = (ctl.clone(), path.clone());
+        let t = std::thread::spawn(move || {
+            // SAFETY: pthread_self has no preconditions.
+            *lock(&c2.thread) = Some(unsafe { libc::pthread_self() });
+            let _gone = ThreadGone(&c2);
+            c2.in_open.store(true, Ordering::SeqCst);
+            nix::fcntl::open(&p2, OFlag::O_WRONLY | OFlag::O_CLOEXEC, Mode::empty()).map(drop)
+        });
+        // woken until it returns (a signal sent before it blocks is lost, as in the daemon)
+        let mut r = None;
+        for _ in 0..200 {
+            ctl.wake();
+            if t.is_finished() {
+                r = Some(t.join().unwrap());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(r, Some(Err(Errno::EINTR)));
+        assert!(
+            lock(&ctl.thread).is_none(),
+            "the handle is cleared as the thread ends"
+        );
+    }
+
+    /// The probe: end of file at once when nobody waits to write; a program waiting in `open` to
+    /// write is let in, and what it writes is read until it closes.
+    #[test]
+    fn a_waiting_writer_is_let_in_and_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p");
+        let pipe = files::make_pipe(&path).unwrap();
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf 'new value' > "$0""#)
+            .arg(&path)
+            .spawn()
+            .unwrap();
+        // a raw probe, as the thread's (no daemon here)
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            let f = nix::fcntl::open(
+                &path,
+                OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap();
+            let mut f = std::fs::File::from(f);
+            let mut buf = [0u8; 64];
+            match f.read(&mut buf) {
+                // nobody waits to write yet: closed at once, as the daemon does (a writer
+                // opening while it is open would write into it)
+                Ok(0) => {
+                    drop(f);
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+            }
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            break;
+        }
+        assert!(
+            child.wait().unwrap().success(),
+            "the writer was let in and finished"
+        );
+        assert_eq!(got, b"new value");
+        let _ = pipe;
     }
 }

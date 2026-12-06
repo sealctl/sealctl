@@ -1,5 +1,5 @@
 //! The program that opened a served pipe (SPEC 28.2): the user's processes that hold it open for
-//! reading (macOS `proc_listpids`, `PROC_PIDLISTFDS` and `PROC_PIDFDVNODEPATHINFO`; Linux
+//! reading or writing (macOS `proc_listpids`, `PROC_PIDLISTFDS` and `PROC_PIDFDVNODEPATHINFO`; Linux
 //! `/proc/<pid>/fd`), whether one of them is a reader on the path's list, judged by the
 //! executable as in SPEC 10.6, and the trimmed text the card, the notification and the usage log
 //! show for it.
@@ -11,10 +11,37 @@ use std::path::Path;
 
 use crate::caller::Proc;
 
+/// A process that holds a file open: whether any of its descriptors reads it, and any writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: i32,
+    pub reads: bool,
+    pub writes: bool,
+}
+
 /// The pids of this user's processes, other than `except`, that hold the pipe `(dev, ino)` open
 /// for reading.
-#[cfg(target_os = "linux")]
 pub fn holders(dev: u64, ino: u64, except: i32) -> Vec<i32> {
+    holding(dev, ino, except)
+        .into_iter()
+        .filter(|h| h.reads)
+        .map(|h| h.pid)
+        .collect()
+}
+
+/// The pids of this user's processes, other than `except`, that hold the pipe `(dev, ino)` open
+/// for writing only (a program writing to it, not a reader).
+pub fn writers(dev: u64, ino: u64, except: i32) -> Vec<i32> {
+    holding(dev, ino, except)
+        .into_iter()
+        .filter(|h| h.writes && !h.reads)
+        .map(|h| h.pid)
+        .collect()
+}
+
+/// This user's processes, other than `except`, that hold the file `(dev, ino)` open, and how.
+#[cfg(target_os = "linux")]
+pub fn holding(dev: u64, ino: u64, except: i32) -> Vec<Holder> {
     use std::os::unix::fs::MetadataExt;
     let me = nix::unistd::getuid().as_raw();
     let mut out = Vec::new();
@@ -31,22 +58,28 @@ pub fn holders(dev: u64, ino: u64, except: i32) -> Vec<i32> {
         let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
             continue;
         };
-        let reads = fds.flatten().any(|fd| {
-            // the link's target: the pipe itself
-            let same = std::fs::metadata(fd.path()).is_ok_and(|m| m.dev() == dev && m.ino() == ino);
-            same && {
-                // `flags:` in octal; a descriptor opened write-only reads nothing
-                let info =
-                    std::fs::read_to_string(p.path().join("fdinfo").join(fd.file_name())).unwrap_or_default();
-                let flags = info
-                    .lines()
-                    .find_map(|l| l.strip_prefix("flags:"))
-                    .and_then(|f| u32::from_str_radix(f.trim(), 8).ok());
-                flags.is_none_or(|f| f & 0o3 != 0o1)
+        let mut h = Holder {
+            pid,
+            reads: false,
+            writes: false,
+        };
+        for fd in fds.flatten() {
+            // the link's target: the file itself
+            if !std::fs::metadata(fd.path()).is_ok_and(|m| m.dev() == dev && m.ino() == ino) {
+                continue;
             }
-        });
-        if reads {
-            out.push(pid);
+            // `flags:` in octal: 0 read-only, 1 write-only, 2 both; unknown counts as a reader
+            let info =
+                std::fs::read_to_string(p.path().join("fdinfo").join(fd.file_name())).unwrap_or_default();
+            let flags = info
+                .lines()
+                .find_map(|l| l.strip_prefix("flags:"))
+                .and_then(|f| u32::from_str_radix(f.trim(), 8).ok());
+            h.reads |= flags.is_none_or(|f| f & 0o3 != 0o1);
+            h.writes |= flags.is_some_and(|f| f & 0o3 != 0o0);
+        }
+        if h.reads || h.writes {
+            out.push(h);
         }
     }
     out
@@ -72,15 +105,15 @@ struct VnodeFdInfoWithPath {
     pvip: libc::vnode_info_path,
 }
 
-/// The pids of this user's processes, other than `except`, that hold the pipe `(dev, ino)` open
-/// for reading.
+/// This user's processes, other than `except`, that hold the file `(dev, ino)` open, and how.
 #[cfg(target_os = "macos")]
-pub fn holders(dev: u64, ino: u64, except: i32) -> Vec<i32> {
+pub fn holding(dev: u64, ino: u64, except: i32) -> Vec<Holder> {
     use std::ffi::c_void;
     use std::mem::{size_of, MaybeUninit};
     const PROC_UID_ONLY: u32 = 4;
     const PROC_PIDFDVNODEPATHINFO: i32 = 2;
     const FREAD: u32 = 1;
+    const FWRITE: u32 = 2;
     let uid = nix::unistd::getuid().as_raw();
     // SAFETY: a null buffer asks for the size only.
     let need = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
@@ -129,10 +162,16 @@ pub fn holders(dev: u64, ino: u64, except: i32) -> Vec<i32> {
             continue;
         }
         fds.truncate(n as usize / size_of::<libc::proc_fdinfo>());
-        let reads = fds
+        let mut h = Holder {
+            pid,
+            reads: false,
+            writes: false,
+        };
+        for f in fds
             .iter()
             .filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
-            .any(|f| {
+        {
+            let flags = {
                 let mut info = MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
                 let size = size_of::<VnodeFdInfoWithPath>() as i32;
                 // SAFETY: the buffer is a zeroed vnode_fdinfowithpath of exactly `size` bytes.
@@ -146,23 +185,29 @@ pub fn holders(dev: u64, ino: u64, except: i32) -> Vec<i32> {
                     )
                 };
                 if r != size {
-                    return false;
+                    continue;
                 }
                 // SAFETY: proc_pidfdinfo filled all `size` bytes.
                 let info = unsafe { info.assume_init() };
                 let st = &info.pvip.vip_vi.vi_stat;
                 // `st_dev` is a 32-bit dev_t on macOS
-                st.vst_dev == dev as u32 && st.vst_ino == ino && info.pfi.fi_openflags & FREAD != 0
-            });
-        if reads {
-            out.push(pid);
+                if st.vst_dev != dev as u32 || st.vst_ino != ino {
+                    continue;
+                }
+                info.pfi.fi_openflags
+            };
+            h.reads |= flags & FREAD != 0;
+            h.writes |= flags & FWRITE != 0;
+        }
+        if h.reads || h.writes {
+            out.push(h);
         }
     }
     out
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn holders(_dev: u64, _ino: u64, _except: i32) -> Vec<i32> {
+pub fn holding(_dev: u64, _ino: u64, _except: i32) -> Vec<Holder> {
     Vec::new()
 }
 
@@ -448,6 +493,14 @@ mod tests {
         assert_eq!(found, vec![child.id() as i32]);
         // this process holds it for writing only, and is not a reader even when not excluded
         assert_eq!(holders(dev, ino, 0), vec![child.id() as i32]);
+        let me_writes = Holder {
+            pid: me,
+            reads: false,
+            writes: true,
+        };
+        assert!(holding(dev, ino, 0).contains(&me_writes));
+        assert_eq!(writers(dev, ino, child.id() as i32), vec![me]);
+        assert!(writers(dev, ino, me).is_empty());
         drop(w);
         let _ = child.wait();
     }
