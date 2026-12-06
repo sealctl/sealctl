@@ -88,8 +88,33 @@ impl MachineFile {
         })
     }
 
-    /// Saves `machine.json` (0600).
-    pub fn save(&self) -> Result<()> {
+    /// Takes the message and status counters of `machine.json` on disk when they are higher than
+    /// this copy's (the same pairing only). The daemon and a command each hold a copy read at its
+    /// start; without this, a command saving its older copy (a words change, a move to a new
+    /// phone key) set the daemon's status `seq` back, and the phone, which ignores a `seq` it has
+    /// seen, dropped every status until the count caught up.
+    pub fn take_disk_counters(&mut self) {
+        let Ok(p) = paths::machine_file() else { return };
+        let Ok(bytes) = std::fs::read(&p).map(Zeroizing::new) else {
+            return;
+        };
+        let Ok(disk) = serde_json::from_slice::<MachineFile>(&bytes) else {
+            return;
+        };
+        self.take_counters_of(&disk);
+    }
+
+    /// The higher counters of `other` when it is the same pairing.
+    fn take_counters_of(&mut self, other: &MachineFile) {
+        if other.machine == self.machine && other.paired == self.paired {
+            self.status_seq = self.status_seq.max(other.status_seq);
+            self.msg_seq = self.msg_seq.max(other.msg_seq);
+        }
+    }
+
+    /// Saves `machine.json` (0600). The counters never go down: higher ones on disk are kept.
+    pub fn save(&mut self) -> Result<()> {
+        self.take_disk_counters();
         paths::ensure_private_dir(&paths::config_dir()?)?;
         let text = Zeroizing::new(serde_json::to_vec_pretty(self)?);
         paths::write_private(&paths::machine_file()?, &text)
@@ -255,4 +280,32 @@ pub fn decode_key32(text: &str) -> Option<[u8; 32]> {
 /// base64url without padding.
 pub fn b64u(bytes: &[u8]) -> String {
     B64.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_never_go_down_and_only_within_one_pairing() {
+        let keys = MachineKeys::generate().unwrap();
+        let mut daemon = MachineFile::new(&keys, "m", "https://r.test", "p", "x").unwrap();
+        daemon.status_seq = 1752;
+        daemon.msg_seq = 40;
+        let copy = |f: &MachineFile| -> MachineFile {
+            serde_json::from_value(serde_json::to_value(f).unwrap()).unwrap()
+        };
+        // a command that read the file earlier and saves its older copy
+        let mut command = copy(&daemon);
+        command.status_seq = 90;
+        command.msg_seq = 41;
+        command.take_counters_of(&daemon);
+        assert_eq!((command.status_seq, command.msg_seq), (1752, 41));
+        // another pairing's counters are not this one's
+        let mut repaired = copy(&daemon);
+        repaired.paired += 1;
+        repaired.status_seq = 0;
+        repaired.take_counters_of(&daemon);
+        assert_eq!(repaired.status_seq, 0);
+    }
 }

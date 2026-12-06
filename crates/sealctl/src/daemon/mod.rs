@@ -1879,6 +1879,8 @@ impl Daemon {
     /// A `report` request body with the status fields (the fallback without a machine channel).
     async fn report_body(&self) -> sealctl_core::wire::RequestBody {
         let mut paired = self.paired.lock().await;
+        // counted on from the highest on disk, so a status never repeats a seq the phone saw
+        paired.file.take_disk_counters();
         paired.file.status_seq += 1;
         let seq = paired.file.status_seq;
         let _ = paired.file.save();
@@ -1912,6 +1914,8 @@ impl Daemon {
             ));
         }
         let mut paired = self.paired.lock().await;
+        // counted on from the highest on disk, so a status never repeats a seq the phone saw
+        paired.file.take_disk_counters();
         paired.file.status_seq += 1;
         let seq = paired.file.status_seq;
         let _ = paired.file.save();
