@@ -221,6 +221,77 @@ fn own_approval_allowed_for_the_session_asks_again_after_the_lock() {
     assert_eq!(log, vec!["Open", "Own"]);
 }
 
+/// The session allowance of an own-approval key is for the agent that was allowed: another
+/// agent and a person's command are asked again; an agent's use after a person's allowance too.
+/// A session opened once keeps nothing, whatever the `own` answer said.
+#[test]
+fn own_approval_allowed_for_the_session_is_for_that_agent_only() {
+    let mut env = Env::new();
+    env.pair();
+    let value = canary();
+    let ((code, _, err), _) = env.with_phone(Answer::Session, || {
+        env.run_in(
+            &["secret", "set", "deploy/token", "--own-approval"],
+            value.as_bytes(),
+        )
+    });
+    assert_eq!(code, 0, "{err}");
+    let agent_run = |agent_var: &str| {
+        let mut c = env.cmd();
+        c.env("SEALCTL_AGENT", "").env(agent_var, "1").args([
+            "run",
+            "-e",
+            "K=deploy/token",
+            "--",
+            "sh",
+            "-c",
+            "test -n \"$K\"",
+        ]);
+        let o = c.output().unwrap();
+        (
+            o.status.code().unwrap(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    // Claude Code: its use of the secret and the key, both for the session
+    let ((code, err), log) = env.with_phone(Answer::Session, || agent_run("CLAUDECODE"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(log, vec!["Agent", "Own"]);
+    let ((code, err), log) = env.with_phone(Answer::Deny, || agent_run("CLAUDECODE"));
+    assert_eq!(code, 0, "{err}");
+    assert!(log.is_empty(), "kept for Claude Code: {log:?}");
+    // another agent, and a person's command, are asked for the key again
+    let ((code, err), log) = env.with_phone(Answer::Once, || agent_run("GEMINI_CLI"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(log, vec!["Agent", "Own"]);
+    let ((code, out, err), log) =
+        env.with_phone(Answer::Session, || env.run(&["secret", "get", "deploy/token"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, value);
+    assert_eq!(log, vec!["Own"]);
+    // the person's allowance covers no agent
+    let ((code, err), log) = env.with_phone(Answer::Once, || agent_run("GEMINI_CLI"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(log, vec!["Agent", "Own"]);
+
+    // a session opened once keeps nothing, even when `own` was answered for the session
+    let (code, _, err) = env.run(&["lock", "--no-backup"]);
+    assert_eq!(code, 0, "{err}");
+    let ((code, _, err), log) = env.with_phone(
+        Answer::ForOwn(Box::new(Answer::Session), Box::new(Answer::Once)),
+        || env.run(&["secret", "get", "deploy/token"]),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(log, vec!["Open", "Own"]);
+    // a session opened afterwards does not find that key kept
+    let ((code, _, err), log) = env.with_phone(Answer::Session, || env.run(&["open"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(log, vec!["Open"]);
+    let ((code, _, err), log) = env.with_phone(Answer::Once, || env.run(&["secret", "get", "deploy/token"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(log, vec!["Own"]);
+}
+
 #[test]
 fn no_daemon_mode() {
     let mut env = Env::new();
