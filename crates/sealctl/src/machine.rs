@@ -94,8 +94,14 @@ impl MachineFile {
     /// phone key) set the daemon's status `seq` back, and the phone, which ignores a `seq` it has
     /// seen, dropped every status until the count caught up.
     pub fn take_disk_counters(&mut self) {
-        let Ok(p) = paths::machine_file() else { return };
-        let Ok(bytes) = std::fs::read(&p).map(Zeroizing::new) else {
+        if let Ok(p) = paths::machine_file() {
+            self.take_counters_at(&p);
+        }
+    }
+
+    /// [`Self::take_disk_counters`] from the file at `p`.
+    fn take_counters_at(&mut self, p: &std::path::Path) {
+        let Ok(bytes) = std::fs::read(p).map(Zeroizing::new) else {
             return;
         };
         let Ok(disk) = serde_json::from_slice::<MachineFile>(&bytes) else {
@@ -114,10 +120,15 @@ impl MachineFile {
 
     /// Saves `machine.json` (0600). The counters never go down: higher ones on disk are kept.
     pub fn save(&mut self) -> Result<()> {
-        self.take_disk_counters();
         paths::ensure_private_dir(&paths::config_dir()?)?;
+        self.save_at(&paths::machine_file()?)
+    }
+
+    /// [`Self::save`] to the file at `p`.
+    fn save_at(&mut self, p: &std::path::Path) -> Result<()> {
+        self.take_counters_at(p);
         let text = Zeroizing::new(serde_json::to_vec_pretty(self)?);
-        paths::write_private(&paths::machine_file()?, &text)
+        paths::write_private(p, &text)
     }
 }
 
@@ -285,6 +296,34 @@ pub fn b64u(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_an_older_copy_keeps_the_counters_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("machine.json");
+        let keys = MachineKeys::generate().unwrap();
+        let mut daemon = MachineFile::new(&keys, "m", "https://r.test", "p", "x").unwrap();
+        let read = |p: &std::path::Path| -> MachineFile {
+            serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+        };
+        // a command reads the file, the daemon then sends statuses and saves
+        daemon.save_at(&p).unwrap();
+        let mut command = read(&p);
+        daemon.status_seq = 1752;
+        daemon.msg_seq = 40;
+        daemon.save_at(&p).unwrap();
+        // the command saves its older copy (a words change): the counters on disk stay
+        command.previous_phone = Some("old".into());
+        command.save_at(&p).unwrap();
+        let disk = read(&p);
+        assert_eq!((disk.status_seq, disk.msg_seq), (1752, 40));
+        assert_eq!(disk.previous_phone.as_deref(), Some("old"));
+        // and the daemon, counting on from the disk, never repeats a seq
+        let mut stale = read(&p);
+        stale.status_seq = 5;
+        stale.take_counters_at(&p);
+        assert_eq!(stale.status_seq, 1752);
+    }
 
     #[test]
     fn counters_never_go_down_and_only_within_one_pairing() {
