@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+## 0.7.4 - unreleased
+
+### Added
+
+- Boot volumes on Linux (SPEC 13.1): `sealctl volume create --kind luks … --boot` and
+  `sealctl volume boot enable|disable <name>`. A system unit, `sealctl-volume@<name>.service`,
+  asks your phone for that volume's key at every boot, with nobody logged in, mounts it, and
+  orders before `sealctl-volumes.target`, which services can wait for. A boot volume stays
+  mounted across locks, the idle allowance and the hard stop until `sealctl volume close`.
+  `--owner user:group` and `--mode` set the mountpoint root for a service account.
+  `boot enable` installs the unit and a sudoers file for exactly the `cryptsetup` and `mount`
+  commands it runs, with `sudo` on a terminal, or prints the commands to run as root.
+
 ### Fixed
 
 - The status `seq` in `machine.json` never goes back: a command saving an older copy of the file (a words change, a move to a new phone key) no longer sets the daemon's count back, after which the phone dropped every status as seen and showed the machine Locked while it was Open.

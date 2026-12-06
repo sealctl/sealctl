@@ -152,7 +152,7 @@ pub fn status(json_out: bool) -> Result<i32> {
                     .find(|b| b.volume.as_deref() == Some(&v.name))
                     .and_then(|b| b.state().last_success)
                     .map(|s| session::rfc3339(s * 1000));
-                json!({"name": v.name, "kind": v.kind.as_str(), "mounted": v.is_open(), "mountpoint": v.mountpoint, "lastBackup": last})
+                json!({"name": v.name, "kind": v.kind.as_str(), "mounted": v.is_open(), "boot": v.boot, "mountpoint": v.mountpoint, "lastBackup": last})
             })
             .collect();
         let out = json!({
@@ -230,15 +230,16 @@ pub fn status(json_out: bool) -> Result<i32> {
                 )
             })
             .unwrap_or_default();
+        let boot = if v.boot { " (boot)" } else { "" };
         if v.is_open() {
             println!(
-                "{head}{} ({}) mounted at {}{last}",
+                "{head}{} ({}) mounted{boot} at {}{last}",
                 v.name,
                 v.kind.label(),
                 v.mountpoint.display()
             );
         } else {
-            println!("{head}{} ({}) closed{last}", v.name, v.kind.label());
+            println!("{head}{} ({}) closed{boot}{last}", v.name, v.kind.label());
         }
     }
     for b in backups.iter().filter(|b| b.volume.is_none()) {
