@@ -1570,6 +1570,8 @@ impl Daemon {
                 channel,
             )
         };
+        // step 1 also wipes the values secret files keep for a second read (SPEC 28.2)
+        self.files.wipe_values(turn);
         let backups = was_open && !no_backup && reason != "words" && reason != "unpaired";
         let mut jobs = Vec::new();
         if backups {

@@ -42,6 +42,8 @@ const REQUESTS_MAX: usize = 6;
 const REQUESTS_PER_MS: u64 = 10 * 60_000;
 /// How often every served path is checked.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How often values kept for a second read are wiped once their window is over.
+const WIPE_EVERY: Duration = Duration::from_secs(2);
 /// How long a reader may take to read the value.
 const WRITE_LIMIT: Duration = Duration::from_secs(30);
 /// How long after `open` returns the reader's descriptor may take to show.
@@ -63,6 +65,22 @@ impl Served {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|c| c.serving())
+    }
+
+    /// Wipes each value kept for a second read whose window is over: its 10 seconds passed, or a
+    /// lock began after it (`locks`: the locks begun so far). The lock calls it at once (SPEC 6.5
+    /// step 1), and a timer every few seconds, so no value outlives its window by more than that.
+    pub(crate) fn wipe_values(&self, locks: u64) {
+        let n = now();
+        for c in lock(&self.paths).iter() {
+            let mut s = lock(&c.state);
+            if s.window
+                .as_ref()
+                .is_some_and(|w| w.locks != locks || n.saturating_sub(w.at) >= REREAD_MS)
+            {
+                s.window = None;
+            }
+        }
     }
 }
 
@@ -367,6 +385,15 @@ pub(crate) async fn stop_all(d: &Arc<Daemon>) {
 /// Checks every served path each minute (SPEC 28.2): one deleted or replaced by a plain file is
 /// no longer served, and the user is told.
 pub(crate) fn start_checks(d: &Arc<Daemon>) {
+    let w = d.clone();
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(WIPE_EVERY);
+        loop {
+            t.tick().await;
+            let locks = w.st().locks_begun;
+            w.files.wipe_values(locks);
+        }
+    });
     let d = d.clone();
     tokio::spawn(async move {
         let mut t = tokio::time::interval(CHECK_EVERY);
@@ -786,6 +813,44 @@ mod tests {
             refusal_text("~/.netrc", None, "more than one program opened it"),
             "sealctl did not give ~/.netrc: more than one program opened it"
         );
+    }
+
+    #[test]
+    fn a_kept_value_is_wiped_when_its_window_is_over() {
+        let served = Served::default();
+        let entry = |p: &str| Entry {
+            path: PathBuf::from(p),
+            secret: "s".into(),
+            readers: vec![],
+            any_reader: false,
+            every_use: false,
+        };
+        let keep = |c: &Ctl, at: u64, locks: u64| {
+            lock(&c.state).window = Some(Window {
+                pid: 1,
+                start: 1,
+                at,
+                locks,
+                value: Zeroizing::new(b"v".to_vec()),
+            });
+        };
+        let kept = |c: &Ctl| lock(&c.state).window.is_some();
+        let (a, b, c) = (
+            Arc::new(Ctl::new(entry("/a"))),
+            Arc::new(Ctl::new(entry("/b"))),
+            Arc::new(Ctl::new(entry("/c"))),
+        );
+        lock(&served.paths).extend([a.clone(), b.clone(), c.clone()]);
+        let n = now();
+        keep(&a, n, 3);
+        keep(&b, n - REREAD_MS, 3);
+        keep(&c, n, 2);
+        served.wipe_values(3);
+        // within its 10 seconds and no lock since: kept; over, or a lock since: wiped
+        assert!(kept(&a) && !kept(&b) && !kept(&c));
+        // a lock wipes the rest
+        served.wipe_values(4);
+        assert!(!kept(&a));
     }
 
     #[test]
