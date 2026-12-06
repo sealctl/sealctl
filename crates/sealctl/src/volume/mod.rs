@@ -3,6 +3,7 @@
 //! reach the OS tools through stdin only.
 
 pub mod apfs;
+pub mod boot;
 pub mod luks;
 pub mod sparsebundle;
 
@@ -86,6 +87,16 @@ pub struct Volume {
     /// Not mounted when the session opens.
     #[serde(default)]
     pub manual: bool,
+    /// A boot volume (SPEC 13.1): unlocked at boot by its system unit, never mounted by a
+    /// session open nor closed by a lock.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boot: bool,
+    /// `user:group` given to the mountpoint root after each mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Octal mode given to the mountpoint root after each mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// Per-kind operations. Passphrases arrive as bytes and are only written to a tool's stdin.
@@ -219,6 +230,12 @@ impl Volume {
         )
     }
 
+    /// Mounted when the session opens and closed when it locks: neither `--manual` nor a boot
+    /// volume (SPEC 13, 13.1).
+    pub fn auto(&self) -> bool {
+        !self.manual && !self.boot
+    }
+
     /// Mounted? A state that cannot be read counts as closed; [`Volume::check_open`] says so.
     pub fn is_open(&self) -> bool {
         self.check_open().unwrap_or(false)
@@ -313,6 +330,10 @@ pub struct CreateOpts {
     pub mountpoint: Option<PathBuf>,
     /// `--manual`.
     pub manual: bool,
+    /// `--owner user:group` for the mountpoint root.
+    pub owner: Option<String>,
+    /// `--mode` for the mountpoint root.
+    pub mode: Option<String>,
 }
 
 fn default_vault_dir() -> Result<PathBuf> {
@@ -371,6 +392,9 @@ pub fn create(opts: CreateOpts, new_key: &mut NewKey<'_>) -> Result<Volume> {
         check: String::new(),
         mountpoint,
         manual: opts.manual,
+        boot: false,
+        owner: opts.owner.clone(),
+        mode: opts.mode.clone(),
     };
     let be = backend(vol.kind);
     let mut got: Option<(String, String)> = None;
