@@ -199,6 +199,20 @@ pub fn status_if_running() -> Option<Value> {
     exchange(s, &json!({"v": 1, "cli": VERSION, "op": "status"})).ok()
 }
 
+/// Has the daemon serve what `files.toml` says now (SPEC 28.2), starting it if needed.
+pub fn files_reload() -> Result<()> {
+    call(json!({"op": "files", "reload": true}))?;
+    Ok(())
+}
+
+/// The same, only when a daemon runs (stopping to serve a path needs no daemon).
+pub fn files_reload_if_running() -> Result<()> {
+    if no_daemon() || connect().is_none() {
+        return Ok(());
+    }
+    files_reload()
+}
+
 /// Tells a running daemon to lock and exit (pairing changed, unpair).
 pub fn stop_running() {
     if let Some(s) = connect() {

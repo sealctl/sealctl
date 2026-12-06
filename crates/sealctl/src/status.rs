@@ -180,6 +180,7 @@ pub fn status(json_out: bool) -> Result<i32> {
             "licence": lic.as_ref().map(|c| c.licence()).unwrap_or("unknown"),
             "until": lic.as_ref().and_then(licence::Cache::feedback_until).map(session::rfc3339),
             "daemon": if daemon.is_some() { "running" } else { "stopped" },
+            "notServed": crate::files::cmd::not_served().iter().map(|(p, why)| json!({"path": p, "reason": why})).collect::<Vec<_>>(),
         });
         println!("{out}");
         let _ = cfg;
@@ -262,6 +263,10 @@ pub fn status(json_out: bool) -> Result<i32> {
             if keys.len() == 1 { "" } else { "s" },
             keys.join(", ")
         );
+    }
+    // served paths that are not served (SPEC 28.10)
+    for (path, why) in crate::files::cmd::not_served() {
+        println!("Files     {path}: not served ({why})");
     }
     for pd in &pend {
         let at = pd["atMs"].as_u64().map(session::hhmm).unwrap_or_default();

@@ -243,6 +243,98 @@ pub fn env_of(_pid: i32) -> Vec<String> {
     Vec::new()
 }
 
+/// When process `pid` started, in the kernel's own units (clock ticks since boot on Linux,
+/// microseconds since the epoch on macOS): with the pid it names one process, as a pid alone
+/// can be reused once that process ends.
+#[cfg(target_os = "linux")]
+pub fn start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ppid …`: field 22 is `starttime`, the 20th after the comm
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// When process `pid` started, in the kernel's own units (clock ticks since boot on Linux,
+/// microseconds since the epoch on macOS): with the pid it names one process, as a pid alone
+/// can be reused once that process ends.
+#[cfg(target_os = "macos")]
+pub fn start_time(pid: i32) -> Option<u64> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, MaybeUninit};
+    let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: the buffer is a zeroed proc_bsdinfo of exactly `size` bytes.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            bsd.as_mut_ptr() as *mut c_void,
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo filled all `size` bytes.
+    let bsd = unsafe { bsd.assume_init() };
+    Some(bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn start_time(_pid: i32) -> Option<u64> {
+    None
+}
+
+/// Whether process `pid`, started at `start` ([`start_time`]), still runs.
+pub fn alive(pid: i32, start: u64) -> bool {
+    start_time(pid) == Some(start) && !ended(pid)
+}
+
+/// Linux keeps a process that ended until its parent reaps it (state `Z`, or `X` while it goes),
+/// with the same start time: it is not alive.
+#[cfg(target_os = "linux")]
+fn ended(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.get(s.rfind(')')? + 1..)?
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+        })
+        .is_some_and(|state| state == "Z" || state == "X")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ended(_pid: i32) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ended_tests {
+    use super::*;
+
+    #[test]
+    fn an_unreaped_child_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as i32;
+        let start = start_time(pid).unwrap();
+        // not reaped yet: its stat stays, state Z
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ended(pid) {
+            assert!(std::time::Instant::now() < deadline, "the child never ended");
+            std::thread::yield_now();
+        }
+        assert_eq!(start_time(pid), Some(start));
+        assert!(!alive(pid, start));
+        child.wait().unwrap();
+    }
+}
+
 /// The program a credential helper serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -764,5 +856,17 @@ mod tests {
             assert!(wanted(&env), "the child's environment was not read");
         }
         assert_eq!(cwd.and_then(|c| std::fs::canonicalize(c).ok()), Some(dir));
+    }
+
+    #[test]
+    fn a_process_is_named_by_its_pid_and_start_time() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = child.id() as i32;
+        let start = start_time(pid).expect("the child's start time");
+        assert!(alive(pid, start));
+        assert!(!alive(pid, start + 1), "another process with the same pid");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!alive(pid, start));
     }
 }

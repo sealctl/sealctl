@@ -61,6 +61,11 @@ pub fn config_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("config.toml"))
 }
 
+/// `files.toml`: the secret files the daemon serves (SPEC 28.2).
+pub fn files_file() -> Result<PathBuf> {
+    Ok(config_dir()?.join("files.toml"))
+}
+
 /// `machine.json`: the pairing.
 pub fn machine_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("machine.json"))

@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+### Added
+
+- Secret files: for a tool that reads its credential only from a file, such as
+  `~/.cloudflared/cert.pem`, `sealctl file import <path>` seals the file, removes it and puts a
+  pipe at the same path. The daemon gives the value to a program on the path's reader list (by
+  its executable), after approval as any use of the secret; any other program, and any program
+  an AI agent runs that is not on the list, reads an empty file, and a desktop notification
+  says why. `sealctl file serve`, `ls`, `stop` (writes the file back) and `renew` (lets a tool
+  write a new one, then seals it) go with it, and `sealctl status` lists served paths that are
+  not served. A tool that writes a served path (a login writing its new credential, into the
+  pipe or as a file renamed over it) has its new value sealed in place of the old once the phone
+  approves it, and the pipe stays; not answered, the new file is written back and the path is no
+  longer served. cloudflared's certificate (asks on every use) and tunnel files need no
+  `--reader`. `file stop`, `file renew` and `--any-reader` are refused inside an agent and
+  denied by the agent hooks.
+
 ### Fixed
 
 - `sealctl run` passes the program's output on as it arrives: masking holds back only a tail that
