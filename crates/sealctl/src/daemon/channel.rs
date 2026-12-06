@@ -208,6 +208,7 @@ pub async fn report_loop(d: &Arc<Daemon>, for_how_long: Duration) -> bool {
                 })
         };
         let Some((request, keys, phone_id, m, p)) = sealed else {
+            d.status_err("a report could not be sealed".into());
             return true;
         };
         let deadline = tokio::time::Instant::now() + approve::WAIT;
@@ -228,6 +229,7 @@ pub async fn report_loop(d: &Arc<Daemon>, for_how_long: Duration) -> bool {
                     if reply.ok {
                         if let Some(ack) = reply.ack {
                             d.ack(ack);
+                            d.status_ok();
                         }
                         for msg in reply.msgs {
                             let take = super::take_message(&mut d.paired.lock().await.file, &msg);

@@ -523,7 +523,7 @@ Status body:
 | `v`, `t` | Version, time |
 | `seq` | Increases by one with every status from this machine; the phone ignores a `seq` it has seen |
 | `state` | `{"s": "locked" \| "open" \| "waiting", "left": <idle seconds left>, "idle"?: <seconds since the last work moment>, "allow"?: <idle allowance in seconds>, "stop": <hard stop time>, "place": <place from the last open>, "busy": [<volumes still mounted after a lock, with the process holding them>]}`; each `busy` item is `{"n": <volume name>, "p": <process name>, "pid"?: <process id>}`. `idle` and `allow` come with `left` while Open, at the status's time (`left` = `allow` − `idle`); a machine from before they existed sends `left` alone, and a phone that does not know them ignores them |
-| `log` | Uses since the last acknowledged status, at most 50: `[{"t", "a", "r", "c", "n": [names], "own": bool}]` |
+| `log` | Uses since the last acknowledged status, oldest first, at most 50 and only as many as fit the sealed size (the rest come with the next status; a command too long by itself ends in `…`): `[{"t", "a", "r", "c", "n": [names], "own": bool}]` |
 | `inv` | Objects on this machine, when changed: `[{"p", "i", "w", "c", "o"}]` as in request `keys` |
 | `migrate` | Re-encryption: `{"items": [{"p", "i", "path", "s", "rw": <seconds>, "re": [<min s>, <max s>], "free": <bytes>, "done": <0 to 1>, "paused": <reason or null>}]}` |
 

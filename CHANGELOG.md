@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## 0.7.4 - unreleased
 
+### Fixed
+
+- Statuses no longer stop reaching the phone after a burst of uses with long command lines: a
+  status carries only the uses that fit its sealed size (the rest go with the next one), where
+  0.7.3 sent fifty whatever their size, so every status failed as too large, and the phone showed
+  the machine Locked while it was Open, until the daemon restarted.
+- Failing statuses are visible: the daemon log warns when they start (and hourly while they go
+  on), and while Open after 20 minutes `sealctl status` and `sealctl doctor` say the phone has not
+  heard from this machine, with the error; `status --json` has `statusProblem` and `phoneHeard`.
+
 ### Added
 
 - Boot volumes on Linux (SPEC 13.1): `sealctl volume create --kind luks … --boot` and

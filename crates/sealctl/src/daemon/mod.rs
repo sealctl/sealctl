@@ -251,7 +251,7 @@ pub struct Pending {
 /// The usage log (protocol.md, Machine status): uses wait here until a status that carried
 /// them is acknowledged. Each status carries the oldest 50 waiting, and an `ack` removes only
 /// what the acknowledged status carried.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct UsageLog {
     /// Entries with their number, oldest first.
     entries: Vec<(u64, LogEntry)>,
@@ -273,16 +273,49 @@ impl UsageLog {
         }
     }
 
-    /// The entries the status `seq` carries, remembered for its `ack`.
-    fn carry(&mut self, seq: u64) -> Vec<LogEntry> {
-        let batch: Vec<&(u64, LogEntry)> = self.entries.iter().take(Self::PER_STATUS).collect();
-        if let Some((last, _)) = batch.last() {
-            self.carried.push((seq, *last));
+    /// The entries the status `seq` carries, remembered for its `ack`: oldest first, at most
+    /// [`Self::PER_STATUS`] and at most `budget` bytes of JSON, so that the sealed status or
+    /// report fits. A status over its size fails every time, and the uses it carries are never
+    /// acknowledged, so it would fail until a restart (seen 2026-12-03 to 12-06: fifty uses with
+    /// long command lines). An entry too long by itself has its command cut; one that still does
+    /// not fit is left out of the phone's log.
+    fn carry(&mut self, seq: u64, budget: usize) -> Vec<LogEntry> {
+        let mut out = Vec::new();
+        let mut used = 2; // the brackets
+        let mut last = None;
+        let mut i = 0;
+        while i < self.entries.len() && out.len() < Self::PER_STATUS {
+            let mut len = entry_len(&self.entries[i].1);
+            if out.is_empty() && used + len > budget {
+                let e = &mut self.entries[i].1;
+                for _ in 0..3 {
+                    if used + len <= budget {
+                        break;
+                    }
+                    cut_command(&mut e.command, used + len - budget);
+                    len = entry_len(e);
+                }
+                if used + len > budget {
+                    log::warn!("a use too long for a status was left out of the phone's log");
+                    self.entries.remove(i);
+                    continue;
+                }
+            }
+            if used + len > budget {
+                break;
+            }
+            used += len;
+            last = Some(self.entries[i].0);
+            out.push(self.entries[i].1.clone());
+            i += 1;
+        }
+        if let Some(last) = last {
+            self.carried.push((seq, last));
             if self.carried.len() > 100 {
                 self.carried.remove(0);
             }
         }
-        batch.into_iter().map(|(_, e)| e.clone()).collect()
+        out
     }
 
     /// The phone stored status `seq`: its entries are done. Returns whether any are left.
@@ -301,7 +334,104 @@ impl UsageLog {
     }
 }
 
+/// The bytes `e` takes in a status's `log` array, with its comma.
+fn entry_len(e: &LogEntry) -> usize {
+    serde_json::to_vec(e).map_or(usize::MAX / 4, |v| v.len()) + 1
+}
+
+/// Cuts at least `over` bytes off `command` (at a character boundary) and marks the cut.
+fn cut_command(command: &mut String, over: usize) {
+    let mut keep = command.len().saturating_sub(over + '…'.len_utf8());
+    while keep > 0 && !command.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    command.truncate(keep);
+    command.push('…');
+}
+
+/// The longest status body that seals within [`sealctl_core::channel::MAX_STATUS`]
+/// characters: base64url of `enc`, signature, body and tag, as for a request.
+const STATUS_BODY_MAX: usize = sealctl_core::channel::MAX_STATUS / 4 * 3
+    - (sealctl_core::request::MAX_SEALED / 4 * 3 - sealctl_core::request::MAX_BODY);
+
+/// Bytes left free in a status or report besides its fields, for JSON escapes the length of
+/// the fields did not count.
+const BODY_SLACK: usize = 64;
+
+/// How long statuses may fail before `status` and `doctor` say the phone has not heard from
+/// this machine.
+const STATUS_PROBLEM_AFTER_MS: u64 = 20 * 60 * 1000;
+
+/// While statuses keep failing, the log says so again at most this often.
+const STATUS_WARN_EVERY_MS: u64 = 60 * 60 * 1000;
+
+/// A status not sent because the relay asked to wait (its `Retry-After`): not a failure.
+#[derive(Debug)]
+struct RelayWait(u64);
+
+impl std::fmt::Display for RelayWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the relay asked to wait {} s more", self.0)
+    }
+}
+
+impl std::error::Error for RelayWait {}
+
 impl State {
+    /// A status or report reached the phone at `n`. Returns whether it ends a run of failures.
+    fn status_delivered(&mut self, n: u64) -> bool {
+        self.heard_at = n;
+        self.failing_why = None;
+        self.failing_since.take().is_some()
+    }
+
+    /// A status or report failed at `n` with `why` (names and relay errors, never values).
+    /// Returns whether the log should say so now: the first failure after a success, then at
+    /// most once an hour while they go on.
+    fn status_failed(&mut self, n: u64, why: String) -> bool {
+        self.failing_why = Some(why);
+        match self.failing_since {
+            None => {
+                self.failing_since = Some(n);
+                self.failing_warned = n;
+                true
+            }
+            Some(_) if n.saturating_sub(self.failing_warned) >= STATUS_WARN_EVERY_MS => {
+                self.failing_warned = n;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// The line `status` and `doctor` show while Open when statuses have failed for more than
+    /// [`STATUS_PROBLEM_AFTER_MS`].
+    fn status_problem(&self, n: u64) -> Option<String> {
+        let since = self.failing_since?;
+        let gone = n.saturating_sub(since);
+        if !self.open || gone <= STATUS_PROBLEM_AFTER_MS {
+            return None;
+        }
+        let why: String = self
+            .failing_why
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        let mins = gone / 60_000;
+        let age = if mins < 120 {
+            format!("{mins} min")
+        } else if mins < 48 * 60 {
+            format!("{} h", mins / 60)
+        } else {
+            format!("{} days", mins / 1440)
+        };
+        Some(format!(
+            "your phone has not heard from this machine for {age} (statuses failing: {why})"
+        ))
+    }
+
     /// When statuses may go out again at `n` (Unix ms; 0: now). The relay's `Retry-After` is
     /// at most an hour (plus 10% jitter here), so a time further ahead than that means the
     /// clock was set back since the refusal: it is dropped, and statuses go out again.
@@ -394,6 +524,13 @@ struct State {
     busy_retries: u64,
     status_dirty: bool,
     last_status: u64,
+    /// When a status or report last reached the phone, Unix ms; 0 before the first.
+    heard_at: u64,
+    /// Since when statuses and reports fail (none reached the phone since), with the last
+    /// error, and when the log last said so.
+    failing_since: Option<u64>,
+    failing_why: Option<String>,
+    failing_warned: u64,
     /// When the relay said to send statuses again (a `Retry-After` on a failed one, as in its
     /// maintenance window), Unix ms; 0 when it did not. None goes out before then, and a
     /// failed one is sent again from then on instead of a minute later.
@@ -1872,6 +2009,9 @@ impl Daemon {
             "words": st.words,
             "pending": st.pending,
             "keysHeld": st.keys.len() + usize::from(st.store_key.is_some()),
+            "phoneHeard": (st.heard_at > 0).then_some(st.heard_at),
+            "statusFailingSince": st.failing_since,
+            "statusProblem": st.status_problem(n),
         })
     }
 
@@ -1879,7 +2019,12 @@ impl Daemon {
     /// The session state and the unacknowledged usage log, as the status or report `seq`
     /// carries them. Called under the `paired` lock that numbered `seq`, so the newest entry a
     /// status carries never goes back as `seq` grows.
-    fn status_parts(&self, seq: u64) -> (sealctl_core::wire::SessionState, Vec<LogEntry>) {
+    fn status_parts(
+        &self,
+        seq: u64,
+        base: impl FnOnce(&sealctl_core::wire::SessionState) -> usize,
+        limit: usize,
+    ) -> (sealctl_core::wire::SessionState, Vec<LogEntry>) {
         {
             let mut st = self.st();
             let n = self.now();
@@ -1892,7 +2037,8 @@ impl Daemon {
                 place: st.saved.place.clone(),
                 busy: if st.open { Vec::new() } else { st.busy.clone() },
             };
-            let log = st.log.carry(seq);
+            let budget = limit.saturating_sub(base(&s).saturating_add(BODY_SLACK));
+            let log = st.log.carry(seq, budget);
             (s, log)
         }
     }
@@ -1905,10 +2051,18 @@ impl Daemon {
         paired.file.status_seq += 1;
         let seq = paired.file.status_seq;
         let _ = paired.file.save();
-        let (state, log) = self.status_parts(seq);
-        drop(paired);
         let mut b = approve::body("report");
         b.seq = Some(seq);
+        let (state, log) = self.status_parts(
+            seq,
+            |s| {
+                let mut c = b.clone();
+                c.state = Some(s.clone());
+                serde_json::to_vec(&c).map_or(usize::MAX / 4, |v| v.len())
+            },
+            sealctl_core::request::MAX_BODY,
+        );
+        drop(paired);
         b.state = Some(state);
         b.log = log;
         b
@@ -1923,16 +2077,51 @@ impl Daemon {
         }
     }
 
+    /// Sends a status and records whether the phone got it (`status` and `doctor` show a run
+    /// of failures; the log says so at warn level).
     async fn send_status(&self) -> Result<()> {
+        let r = self.send_status_once().await;
+        match &r {
+            Ok(()) => self.status_ok(),
+            Err(e) if e.downcast_ref::<RelayWait>().is_some() => {}
+            Err(e) => self.status_err(format!("{e:#}")),
+        }
+        r
+    }
+
+    /// A status or report reached the phone.
+    pub(crate) fn status_ok(&self) {
+        let n = self.now();
+        let since = self.st().failing_since;
+        if self.st().status_delivered(n) {
+            let mins = n.saturating_sub(since.unwrap_or(n)) / 60_000;
+            log::info!("status: the phone hears this machine again (statuses failed for {mins} min)");
+        }
+    }
+
+    /// A status or report failed with `why`.
+    pub(crate) fn status_err(&self, why: String) {
+        let n = self.now();
+        let (warn, since) = {
+            let mut st = self.st();
+            let warn = st.status_failed(n, why.clone());
+            (warn, st.failing_since.unwrap_or(n))
+        };
+        if warn {
+            let mins = n.saturating_sub(since) / 60_000;
+            log::warn!("status: {why} (the phone has not heard this machine's state for {mins} min)");
+        } else {
+            log::info!("status: {why}");
+        }
+    }
+
+    async fn send_status_once(&self) -> Result<()> {
         let n = self.now();
         let retry_at = self.st().status_retry_at(n);
         if n < retry_at {
             // the relay asked to wait; the tick sends it then
             self.st().status_dirty = true;
-            return Err(anyhow::anyhow!(
-                "the relay asked to wait {} s more",
-                (retry_at - n).div_ceil(1000)
-            ));
+            return Err(anyhow::Error::new(RelayWait((retry_at - n).div_ceil(1000))));
         }
         let mut paired = self.paired.lock().await;
         // counted on from the highest on disk, so a status never repeats a seq the phone saw
@@ -1940,9 +2129,24 @@ impl Daemon {
         paired.file.status_seq += 1;
         let seq = paired.file.status_seq;
         let _ = paired.file.save();
-        let (state, log) = self.status_parts(seq);
-        let busy = state.busy.clone();
         let time = self.now();
+        let (state, log) = self.status_parts(
+            seq,
+            |s| {
+                let bare = sealctl_core::wire::MachineStatus {
+                    version: 1,
+                    time,
+                    seq,
+                    state: Some(s.clone()),
+                    log: Vec::new(),
+                    inventory: Vec::new(),
+                    migrate: None,
+                };
+                serde_json::to_vec(&bare).map_or(usize::MAX / 4, |v| v.len())
+            },
+            STATUS_BODY_MAX,
+        );
+        let busy = state.busy.clone();
         // the deadline the phone counts down to
         let deadline = state
             .left
@@ -2704,21 +2908,131 @@ mod tests {
         v.iter().map(|e| e.time).collect()
     }
 
+    /// Fifty uses with long command lines (an agent's `sealctl run …`) made a status too large
+    /// to seal; it failed every minute and its uses were never acknowledged, until a restart.
+    #[test]
+    fn a_status_full_of_long_uses_still_seals() {
+        let keys = sealctl_core::MachineKeys::generate().unwrap();
+        let mut raw = [0u8; 64];
+        getrandom::fill(&mut raw).unwrap();
+        let phone_keys = sealctl_core::PhoneKeys::from_bytes(raw.to_vec()).unwrap();
+        let phone = sealctl_core::PhonePublic {
+            identity: *phone_keys.identity_public(),
+            box_key: *phone_keys.box_public(),
+        };
+        let long = |i: u64| LogEntry {
+            time: 1_796_311_103_868 + i,
+            agent: Some("Claude Code".into()),
+            repository: Some("github.com/oleksiyp/edge-ops".into()),
+            command: format!(
+                "sealctl run --no-project -e V=ndr/r2-read -- sh -c '{}'",
+                "x".repeat(400)
+            ),
+            names: vec!["ndr/r2-read".into(), "ndr/gcp-sealctl-staging".into()],
+            own: false,
+        };
+        let state = sealctl_core::wire::SessionState {
+            session: "open".into(),
+            left: Some(14_000),
+            idle: Some(10),
+            allow: Some(14_400),
+            stop: Some(1_796_346_000_000),
+            place: Some("trusted".into()),
+            busy: Vec::new(),
+        };
+        let status = |log: Vec<LogEntry>| sealctl_core::wire::MachineStatus {
+            version: 1,
+            time: 1_796_311_103_868,
+            seq: 1752,
+            state: Some(state.clone()),
+            log,
+            inventory: Vec::new(),
+            migrate: None,
+        };
+        let mut log = UsageLog::default();
+        for i in 0..60 {
+            log.push(long(i));
+        }
+        // as before: fifty, whatever their size
+        let all = log.clone().carry(1, usize::MAX);
+        assert_eq!(all.len(), 50);
+        assert!(sealctl_core::channel::seal_status(&keys, &phone, &status(all)).is_err());
+        // now: as many as fit, and the rest goes with the next status
+        let base = serde_json::to_vec(&status(Vec::new())).unwrap().len();
+        let first = log.carry(1, STATUS_BODY_MAX - base - BODY_SLACK);
+        assert!(!first.is_empty() && first.len() < 50);
+        sealctl_core::channel::seal_status(&keys, &phone, &status(first.clone())).unwrap();
+        assert!(log.ack(1));
+        let second = log.carry(2, STATUS_BODY_MAX - base - BODY_SLACK);
+        assert_eq!(second[0].time, first.last().unwrap().time + 1);
+        // a report (the fallback) fits its smaller body as well
+        let mut b = crate::approve::body("report");
+        b.seq = Some(3);
+        b.state = Some(state.clone());
+        let rbase = serde_json::to_vec(&b).unwrap().len();
+        b.log = log.carry(3, sealctl_core::request::MAX_BODY - rbase - BODY_SLACK);
+        assert!(!b.log.is_empty());
+        let id = sealctl_core::request::new_request_id().unwrap();
+        sealctl_core::request::seal_request(&keys, &phone, &id, b).unwrap();
+    }
+
+    #[test]
+    fn a_use_too_long_by_itself_is_cut_to_fit() {
+        let mut log = UsageLog::default();
+        log.push(LogEntry {
+            time: 1,
+            command: "é".repeat(3000),
+            ..LogEntry::default()
+        });
+        log.push(entry(2));
+        let one = log.carry(1, 500);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].command.ends_with('…'));
+        assert!(entry_len(&one[0]) + 2 <= 500);
+        assert!(log.ack(1));
+        assert_eq!(times(&log.carry(2, 500)), [2]);
+    }
+
+    #[test]
+    fn failing_statuses_warn_once_then_hourly_and_show_after_twenty_minutes() {
+        let mut st = State {
+            open: true,
+            ..State::default()
+        };
+        let t = 1_796_000_000_000;
+        assert!(st.status_failed(t, "relay down".into()));
+        assert!(!st.status_failed(t + 60_000, "relay down".into()));
+        assert_eq!(st.status_problem(t + 20 * 60_000), None);
+        assert_eq!(
+            st.status_problem(t + 3 * 3_600_000).unwrap(),
+            "your phone has not heard from this machine for 3 h (statuses failing: relay down)"
+        );
+        assert!(st.status_failed(t + 3_600_000, "relay down".into()));
+        // Locked: nothing to say (no statuses are due)
+        st.open = false;
+        assert_eq!(st.status_problem(t + 3 * 3_600_000), None);
+        st.open = true;
+        assert!(st.status_delivered(t + 4 * 3_600_000));
+        assert_eq!(st.status_problem(t + 5 * 3_600_000), None);
+        assert_eq!(st.heard_at, t + 4 * 3_600_000);
+        assert!(!st.status_delivered(t + 5 * 3_600_000));
+    }
+
     #[test]
     fn an_ack_drops_only_what_its_status_carried() {
         let mut log = UsageLog::default();
         for i in 1..=3 {
             log.push(entry(i));
         }
-        assert_eq!(times(&log.carry(7)), [1, 2, 3]);
+        assert_eq!(times(&log.carry(7, usize::MAX)), [1, 2, 3]);
         // a use after status 7 was built, before its ack
         log.push(entry(4));
         assert!(log.ack(7));
-        assert_eq!(times(&log.carry(8)), [4]);
+        assert_eq!(times(&log.carry(8, usize::MAX)), [4]);
         // an ack of an older status changes nothing more
         assert!(log.ack(7));
         assert!(!log.ack(8));
-        assert!(log.carry(9).is_empty());
+        assert!(log.carry(9, usize::MAX).is_empty());
     }
 
     #[test]
@@ -2727,12 +3041,12 @@ mod tests {
         for i in 1..=120 {
             log.push(entry(i));
         }
-        let first = log.carry(1);
+        let first = log.carry(1, usize::MAX);
         assert_eq!(times(&first), (1..=50).collect::<Vec<_>>());
         assert!(log.ack(1));
-        assert_eq!(times(&log.carry(2)), (51..=100).collect::<Vec<_>>());
+        assert_eq!(times(&log.carry(2, usize::MAX)), (51..=100).collect::<Vec<_>>());
         assert!(log.ack(2));
-        assert_eq!(times(&log.carry(3)), (101..=120).collect::<Vec<_>>());
+        assert_eq!(times(&log.carry(3, usize::MAX)), (101..=120).collect::<Vec<_>>());
         assert!(!log.ack(3));
     }
 
@@ -2742,7 +3056,7 @@ mod tests {
         for i in 1..=250 {
             log.push(entry(i));
         }
-        assert_eq!(log.carry(1)[0].time, 51);
+        assert_eq!(log.carry(1, usize::MAX)[0].time, 51);
         // an ack for a status this daemon did not send drops nothing
         let mut fresh = UsageLog::default();
         fresh.push(entry(1));
