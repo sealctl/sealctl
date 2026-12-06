@@ -125,8 +125,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The wall clock, Unix ms, with the test offset (`test-clock-ahead-ms`, test-hooks builds) in it.
 fn now() -> u64 {
-    crate::machine::now_ms()
+    crate::relay::wall_clock().0
 }
 
 impl Ctl {
@@ -561,6 +562,9 @@ fn serve_one(
         }
     };
     let ctx_cmd = format!("{by} · reads {shown}");
+    // only an approved read opens the window: a read served from it keeps the window's start,
+    // so a program polling the path asks again 10 seconds after its approval
+    let from_window = cached.is_some();
     let value = match cached {
         Some(v) => {
             log_use(d, &who, &ctx_cmd, &e.secret);
@@ -650,6 +654,9 @@ fn serve_one(
     let locks = d.st().locks_begun;
     let mut s = lock(&ctl.state);
     s.last_read = Some((now(), by.clone()));
+    if from_window {
+        return;
+    }
     s.window = (!every_use).then(|| Window {
         pid,
         start,

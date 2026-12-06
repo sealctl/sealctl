@@ -420,6 +420,51 @@ fn a_second_read_within_ten_seconds_asks_nothing_more() {
     assert_eq!(asked, vec!["Open"]);
 }
 
+/// The window counts from the approved read, not from the last read: a program reading the path
+/// at 0, 6 and 12 seconds (the wall clock moved on by the test hook) asks again at 12.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_ten_seconds_count_from_the_approved_read() {
+    let (env, path, value) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    lock(&env);
+    let gates: Vec<PathBuf> = (1..=2).map(|i| env.h().join(format!("gate{i}"))).collect();
+    for g in &gates {
+        assert!(Command::new("mkfifo").arg(g).status().unwrap().success());
+    }
+    let ahead = env.h().join("s/sealctl/test-clock-ahead-ms");
+    let (p, g1, g2) = (
+        path.to_str().unwrap(),
+        gates[0].to_str().unwrap(),
+        gates[1].to_str().unwrap(),
+    );
+    let ((_, out, _), asked) = env.with_phone(Answer::Once, || {
+        let r = read_with(
+            &env,
+            &path,
+            &format!(r#"fakereader "{p}" "{g1}" "{p}" "{g2}" "{p}""#),
+            false,
+        );
+        for (n, (gate, ms)) in gates.iter().zip([6_000, 12_000]).enumerate() {
+            assert!(
+                until(30, || std::fs::read_to_string(&r.out)
+                    .unwrap_or_default()
+                    .matches(value.as_str())
+                    .count()
+                    > n),
+                "read {} served",
+                n + 1
+            );
+            std::fs::write(&ahead, ms.to_string()).unwrap();
+            std::fs::write(gate, "").unwrap();
+        }
+        r.wait(30)
+    });
+    let _ = std::fs::remove_file(&ahead);
+    assert_eq!(out, format!("{value}{value}{value}"));
+    assert_eq!(asked, vec!["Open", "Open"]);
+}
+
 #[test]
 fn a_decline_quiets_that_program_for_a_minute() {
     let (env, path, _) = machine();
