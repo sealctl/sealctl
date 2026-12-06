@@ -57,6 +57,18 @@ fn target(o: &Opts, what: &str) -> Result<Target> {
     if readers.iter().any(|r| r.trim().is_empty()) {
         return Err(fail(exit::USAGE, "A reader is a program's name or path."));
     }
+    // a reader given as a relative path is judged by its full path (the daemon runs elsewhere)
+    let here = std::env::current_dir().ok();
+    let readers: Vec<String> = readers
+        .into_iter()
+        .map(|r| match &here {
+            Some(d) if r.contains('/') && !Path::new(&r).is_absolute() => {
+                let full = d.join(&r);
+                std::fs::canonicalize(&full).unwrap_or(full).display().to_string()
+            }
+            _ => r,
+        })
+        .collect();
     if let Some(r) = readers
         .iter()
         .find(|r| super::reader::is_interpreter(r.rsplit('/').next().unwrap_or(r)))
@@ -78,6 +90,16 @@ fn target(o: &Opts, what: &str) -> Result<Target> {
         known,
         readers,
     })
+}
+
+/// Without a login service the daemon a command starts stays while it serves a file, but after
+/// a reboot a served path waits until a sealctl command starts it again (SPEC 28).
+fn service_note() {
+    if !crate::service::is_installed(crate::service::DAEMON_LABEL) {
+        eprintln!(
+            "No sealctl login service is installed: after a reboot this path waits until a sealctl command starts the daemon. Run: sealctl pair (it installs the service) or start one with: sealctl status"
+        );
+    }
 }
 
 fn readers_line(e: &Entry) -> String {
@@ -119,10 +141,26 @@ pub fn import(o: Opts) -> Result<()> {
     // served before is replaced (a tool wrote a new file there); another secret named with
     // --secret is the user's.
     let ours = o.secret.is_none() || list.get(&t.path).is_some_and(|e| e.secret == secret);
-    if Store::configured()?.exists(&secret) && !ours {
+    let exists = Store::configured()?.exists(&secret);
+    if exists && !ours {
         return Err(fail(
             exit::USAGE,
             format!("{secret} exists already. Name another one: --secret <name>"),
+        ));
+    }
+    // inside an agent, import seals only the bytes of this file: it never points readers at a
+    // secret already stored (SPEC 28.2, Agents)
+    if exists && o.secret.is_some() {
+        term::refuse_agent(&format!("sealctl file import --secret {secret}"))?;
+    }
+    // two paths can give the same default name (~/.config/a/b, ~/.config/a-b)
+    if let Some(other) = list.files.iter().find(|e| e.secret == secret && e.path != t.path) {
+        return Err(fail(
+            exit::USAGE,
+            format!(
+                "{secret} is the secret of {} already. Name another one: --secret <name>",
+                paths::tilde(&other.path)
+            ),
         ));
     }
     seal(&secret, &value, every_use, &t.shown)?;
@@ -142,12 +180,26 @@ pub fn import(o: Opts) -> Result<()> {
         approval_words(&e)
     );
     // read again: another file command may have changed it while the phone was asked
-    let mut list = Files::load()?;
-    list.set(e);
-    list.save()?;
+    if let Err(err) = Files::load().and_then(|mut list| {
+        list.set(e);
+        list.save()
+    }) {
+        // not registered, so nothing would serve the pipe: the file comes back as it was
+        undo_pipe(&t.path, &value);
+        return Err(err.context(format!("{} is kept as a plain file", t.shown)));
+    }
     client::files_reload()?;
     eprintln!("{said}");
+    service_note();
     Ok(())
+}
+
+/// Puts `value` back as the plain file at `path` in place of the pipe made for it, when the
+/// pipe is still what is there (a file a tool wrote meanwhile is left alone).
+fn undo_pipe(path: &Path, value: &[u8]) {
+    if matches!(super::look(path), Ok(Found::Pipe(..))) {
+        let _ = paths::write_private(path, value);
+    }
 }
 
 fn approval_words(e: &Entry) -> &'static str {
@@ -161,6 +213,8 @@ fn approval_words(e: &Entry) -> &'static str {
 /// `sealctl file serve <path> --secret <name>`: serves a stored secret at a path where nothing
 /// is (or sealctl's pipe already is).
 pub fn serve(o: Opts) -> Result<()> {
+    // it points a path, with its readers, at a secret already stored: only the person does
+    term::refuse_agent("sealctl file serve")?;
     let t = target(&o, "serve")?;
     let secret = o.secret.clone().context("--secret is needed")?;
     crate::store::check_name(&secret)?;
@@ -213,6 +267,7 @@ pub fn serve(o: Opts) -> Result<()> {
     list.save()?;
     client::files_reload()?;
     eprintln!("{said}");
+    service_note();
     Ok(())
 }
 
@@ -356,6 +411,9 @@ pub fn stop(path: &Path, keep: bool) -> Result<()> {
     } else {
         None
     };
+    // look again after the phone's approval: a tool may have written a plain file meanwhile,
+    // which is left as it is
+    let found = super::look(&path)?;
     // read again after the phone's approval: another file command may have changed it
     let mut list = Files::load()?;
     list.remove(&path);
@@ -412,6 +470,7 @@ pub fn renew(path: &Path, command: &[String]) -> Result<i32> {
     super::remove_pipe(&path)?;
     let code = run_child(prog, args);
     // whatever happened, the path is served again, with the new value when there is one
+    let mut sealed: Option<zeroize::Zeroizing<Vec<u8>>> = None;
     let renewed = (|| -> Result<bool> {
         match super::look(&path)? {
             Found::Plain(_) => {
@@ -421,6 +480,7 @@ pub fn renew(path: &Path, command: &[String]) -> Result<i32> {
                 seal(&e.secret, &value, own, &shown)?;
                 super::zero_and_remove_sealed(&path, &value)?;
                 super::make_pipe(&path)?;
+                sealed = Some(value);
                 Ok(true)
             }
             Found::Missing => {
@@ -435,9 +495,16 @@ pub fn renew(path: &Path, command: &[String]) -> Result<i32> {
         }
     })();
     // read again: the command ran on this terminal for as long as it took
-    let mut list = Files::load()?;
-    list.set(e.clone());
-    list.save()?;
+    if let Err(err) = Files::load().and_then(|mut list| {
+        list.set(e.clone());
+        list.save()
+    }) {
+        // not registered, so nothing would serve the pipe: the new file comes back
+        if let Some(v) = &sealed {
+            undo_pipe(&path, v);
+        }
+        return Err(err.context(format!("{shown} is not served")));
+    }
     client::files_reload()?;
     match renewed? {
         true => eprintln!("Sealed the new {shown} as {}; serving it again.", e.secret),

@@ -229,7 +229,7 @@ fn denied_verb(verb: &str, sub: Option<&str>) -> Option<&'static str> {
         | ("secret", Some("import-env"))
         | ("project", Some("trust"))
         | ("volume" | "ssh", Some("import")) => Some(USER_ONLY),
-        ("file", Some("stop" | "renew")) => Some(FILE_USER_ONLY),
+        ("file", Some("stop" | "renew" | "serve")) => Some(FILE_USER_ONLY),
         _ => None,
     }
 }
@@ -2137,6 +2137,7 @@ mod tests {
             "sealctl file renew ~/.cloudflared/cert.pem -- cloudflared tunnel login",
             "sealctl file import ~/.netrc --any-reader",
             "sealctl file serve ~/.netrc --secret file/netrc --any-reader",
+            "sealctl file serve ~/.netrc --secret file/netrc --reader curl",
             "sh -c 'sealctl file import ~/.x --reader a --any-reader'",
         ] {
             assert!(bash(c).is_some(), "should deny: {c}");

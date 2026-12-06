@@ -334,6 +334,16 @@ fn the_agent_hooks_commands_are_refused_inside_an_agent() {
             "--any-reader",
         ],
         vec!["file", "import", p, "--any-reader"],
+        // serve points readers at a stored secret: never from an agent, listed readers or not
+        vec![
+            "file",
+            "serve",
+            p,
+            "--secret",
+            "file/config-tool-token",
+            "--reader",
+            "fakereader",
+        ],
     ] {
         let (code, err) = agent(&args);
         assert_eq!(code, 8, "{args:?}: {err}");
@@ -343,6 +353,23 @@ fn the_agent_hooks_commands_are_refused_inside_an_agent() {
     let (code, err) = agent(&["file", "ls"]);
     assert_eq!(code, 0, "{err}");
     assert!(is_pipe(&path), "still served");
+    // import from an agent seals only its own file's bytes: naming a stored secret is refused,
+    // even the one this path served before (a tool's plain file in place of the pipe)
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "agent-chosen-bytes").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (code, err) = agent(&[
+        "file",
+        "import",
+        p,
+        "--secret",
+        "file/config-tool-token",
+        "--reader",
+        "fakereader",
+    ]);
+    assert_eq!(code, 8, "{err}");
+    assert!(err.contains("Not inside an AI agent"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "agent-chosen-bytes");
 }
 
 #[test]
@@ -576,6 +603,92 @@ fn renew_seals_what_the_tool_writes() {
     let (_, out, _) = read(&env, &path).wait(20);
     assert_eq!(out, new);
     assert_ne!(out, value);
+}
+
+/// Two paths whose default names are the same (`~/.config/a/b` and `~/.config/a-b`): the
+/// second import is refused, so it never replaces the first path's credential.
+#[test]
+fn a_default_name_another_path_uses_is_refused() {
+    let (env, _, _) = machine();
+    let base = env.h().join(".config/a");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let first = base.join("b");
+    let second = env.h().join(".config/a-b");
+    for (f, v) in [(&first, "first-value-1234"), (&second, "second-value-5678")] {
+        std::fs::write(f, v).unwrap();
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    import(&env, &first, &["--reader", "fakereader"]);
+    let ((code, _, err), _) = env.with_phone(Answer::Session, || {
+        env.run(&[
+            "file",
+            "import",
+            second.to_str().unwrap(),
+            "--reader",
+            "fakereader",
+        ])
+    });
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("~/.config/a/b already"), "{err}");
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "second-value-5678");
+    let (_, out, _) = read(&env, &first).wait(20);
+    assert_eq!(out, "first-value-1234");
+}
+
+/// A tool that writes a plain file over the pipe while `file stop` waits for the phone keeps it:
+/// the stored value is not renamed over the newer file.
+#[test]
+fn stop_leaves_a_file_a_tool_wrote_during_the_approval() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    lock(&env);
+    let p = path.to_str().unwrap();
+    let mut child = env
+        .cmd()
+        .args(["file", "stop", p])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // the request waits on the phone
+    assert!(until(30, || env.run(&["status"]).1.contains("Waiting")));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "newer-credential").unwrap();
+    let (status, _) = env.with_phone(Answer::Session, || child.wait().unwrap());
+    assert!(status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer-credential");
+    assert!(ls(&env).is_empty());
+}
+
+/// When files.toml cannot be saved after the approval, import puts the file back as it was: no
+/// pipe is left without a daemon thread to serve it.
+#[test]
+fn import_puts_the_file_back_when_it_cannot_register_the_path() {
+    let (env, path, value) = machine();
+    lock(&env);
+    let child = env
+        .cmd()
+        .args(["file", "import", path.to_str().unwrap(), "--reader", "fakereader"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(until(30, || env.run(&["status"]).1.contains("Waiting")));
+    // files.toml can no longer be written
+    let toml = env.h().join(".config/sealctl/files.toml");
+    let _ = std::fs::remove_file(&toml);
+    std::fs::create_dir(&toml).unwrap();
+    let (out, _) = env.with_phone(Answer::Session, || child.wait_with_output().unwrap());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("kept as a plain file"), "{err}");
+    let m = std::fs::symlink_metadata(&path).unwrap();
+    assert!(m.file_type().is_file());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), value);
+    std::fs::remove_dir(&toml).unwrap();
 }
 
 #[test]

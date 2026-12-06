@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -286,16 +286,18 @@ pub(crate) fn status(d: &Daemon) -> Vec<Value> {
 /// Serves what `files.toml` says: starts the paths not served yet (making the pipe where it is
 /// missing), stops those no longer listed or changed, and leaves the others as they are.
 pub(crate) async fn reload(d: &Arc<Daemon>) -> Result<()> {
-    let wanted = files::Files::load()?.files;
     let rt = tokio::runtime::Handle::current();
     let d = d.clone();
-    tokio::task::spawn_blocking(move || reload_now(&d, rt, wanted))
+    tokio::task::spawn_blocking(move || reload_now(&d, rt))
         .await
-        .map_err(|_| anyhow::anyhow!("reloading files.toml stopped"))
+        .map_err(|_| anyhow::anyhow!("reloading files.toml stopped"))?
 }
 
-fn reload_now(d: &Arc<Daemon>, rt: tokio::runtime::Handle, wanted: Vec<Entry>) {
+/// Reads `files.toml` while it holds the list, so two reloads at once apply in the order they
+/// read the file and the last one is what the file says.
+fn reload_now(d: &Arc<Daemon>, rt: tokio::runtime::Handle) -> Result<()> {
     let mut list = lock(&d.files.paths);
+    let wanted = files::Files::load()?.files;
     let old = std::mem::take(&mut *list);
     let mut keep = Vec::new();
     for c in old {
@@ -328,6 +330,7 @@ fn reload_now(d: &Arc<Daemon>, rt: tokio::runtime::Handle, wanted: Vec<Entry>) {
         keep.push(start(d, &rt, e));
     }
     *list = keep;
+    Ok(())
 }
 
 /// Starts serving `e`: its pipe (made where nothing is), then its thread.
@@ -562,7 +565,7 @@ fn serve_one(
         return refuse(d, ctl, &who, &why);
     }
     // for the minute after a decline: the executable, or the script an interpreter runs
-    let exe = reader::program(proc);
+    let exe = reader::program_in(proc, cwd.as_deref());
     // an own-approval secret asks on every use, whatever files.toml says
     let own = d
         .store()
@@ -611,14 +614,16 @@ fn serve_one(
         None => {
             // the phone may be asked: Locked, every use, or an agent's use
             let may_ask = !open || every_use || agent.is_some();
-            if may_ask && lock(&ctl.state).requests.len() >= REQUESTS_MAX {
+            // Locked with an every-use secret: the session opens, then the secret asks too
+            let at_most = if !open && every_use { 2 } else { 1 };
+            if may_ask && lock(&ctl.state).requests.len() + at_most > REQUESTS_MAX {
                 return refuse(d, ctl, &who, "6 requests in 10 minutes; try again later");
             }
-            let asked = Arc::new(AtomicBool::new(false));
+            let asked = Arc::new(AtomicUsize::new(0));
             let a2 = asked.clone();
             let ev: Events = Arc::new(move |v| {
                 if v["event"] == "waiting" {
-                    a2.store(true, Ordering::SeqCst);
+                    a2.fetch_add(1, Ordering::SeqCst);
                 }
             });
             let repo = cwd.as_deref().and_then(crate::approve::repo_of);
@@ -654,7 +659,8 @@ fn serve_one(
             });
             let r = rt.block_on(super::for_client(gone_rx, d.op_values(req, &ev)));
             watch.abort();
-            if asked.load(Ordering::SeqCst) {
+            // each request that reached the phone counts
+            for _ in 0..asked.load(Ordering::SeqCst) {
                 lock(&ctl.state).requests.push_back(now());
             }
             match r {

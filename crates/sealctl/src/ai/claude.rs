@@ -34,6 +34,7 @@ pub const DENY: &[&str] = &[
     "Bash(sealctl project trust *)",
     "Bash(sealctl file stop *)",
     "Bash(sealctl file renew *)",
+    "Bash(sealctl file serve *)",
     "Bash(sealctl file * --any-reader*)",
     "Read(**/*.sealed)",
     "Read(~/.config/sealctl/machine.json)",

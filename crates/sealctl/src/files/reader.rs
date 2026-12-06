@@ -210,8 +210,21 @@ fn script(p: &Proc) -> Option<&str> {
 /// The program `p` runs, as a decline remembers it: the script an interpreter runs, else the
 /// executable.
 pub fn program(p: &Proc) -> std::path::PathBuf {
+    program_in(p, None)
+}
+
+/// [`program`], with a relative script found from the reader's folder `cwd` and made canonical,
+/// so `python3 ./twine` and `python3 /project/twine` are one program.
+pub fn program_in(p: &Proc, cwd: Option<&Path>) -> std::path::PathBuf {
     match script(p) {
-        Some(s) => s.into(),
+        Some(s) => {
+            let s = Path::new(s);
+            let full = match cwd {
+                Some(d) if !s.is_absolute() => d.join(s),
+                _ => s.to_path_buf(),
+            };
+            std::fs::canonicalize(&full).unwrap_or(full)
+        }
         None => p.exe.clone().unwrap_or_default(),
     }
 }
@@ -333,6 +346,21 @@ mod tests {
         for (proc, want) in cases {
             assert_eq!(trimmed(&proc), want, "{proc:?}");
         }
+    }
+
+    #[test]
+    fn a_script_is_one_program_however_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("twine"), "").unwrap();
+        let rel = p("/usr/bin/python3", &["python3", "./twine"]);
+        let abs = p(
+            "/usr/bin/python3",
+            &["python3", &dir.path().join("twine").display().to_string()],
+        );
+        assert_eq!(
+            program_in(&rel, Some(dir.path())),
+            program_in(&abs, Some(dir.path()))
+        );
     }
 
     #[test]

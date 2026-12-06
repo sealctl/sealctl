@@ -2566,9 +2566,10 @@ pub fn run(spawned: bool) -> Result<()> {
         // mismatch included.
         drop(listener);
         let _ = std::fs::remove_file(&sock);
-        // readers waiting in `open` wait on for the next daemon
-        files::stop_all(&d).await;
+        // lock first, as any exit (SPEC 6.1, 6.5): keys and kept values go before anything else;
+        // then readers waiting in `open` wait on for the next daemon
         d.on_exit().await;
+        files::stop_all(&d).await;
         let _ = std::fs::remove_file(paths::ssh_agent_socket()?);
         Ok(())
     })
