@@ -495,6 +495,10 @@ struct State {
     store_key: Option<ObjectKey>,
     keys: BTreeMap<String, ObjectKey>,
     allowed: BTreeSet<Allowed>,
+    /// Own-approval keys the phone granted for the session ("Allow for this session" on an
+    /// `own` card), by object id and the agent that asked (`None`: no agent). Wiped at the lock
+    /// with the other keys (SPEC 6.5 step 1).
+    own_kept: BTreeMap<(String, Option<String>), ObjectKey>,
     /// Parts of an `answers` list whose last part has not arrived yet.
     answers_parts: Vec<Allowed>,
     words: Option<String>,
@@ -1390,19 +1394,50 @@ impl Daemon {
             Some(k) => k,
             None => self.session_store_key()?,
         };
-        // own-approval secrets: an `own` request every time
+        // own-approval secrets: an `own` request every time, unless the phone allowed that
+        // object for this session to the same agent (or to no agent: an SSH signature's agent is
+        // the one its program runs under)
+        let own_agent = req
+            .agent
+            .clone()
+            .or_else(|| req.about.as_ref().and_then(|a| a.agent.clone()));
+        let mut own_keys = BTreeMap::new();
+        {
+            let st = self.st();
+            if st.open {
+                for (_, h) in &headers {
+                    if let Some(k) = st.own_kept.get(&(h.file_id.clone(), own_agent.clone())) {
+                        own_keys.insert(h.file_id.clone(), copy_key(k));
+                    }
+                }
+            }
+        }
         let own: Vec<RequestItem> = headers
             .iter()
-            .filter(|(_, h)| h.mode == sealctl_core::sealed::Mode::OwnApproval)
+            .filter(|(_, h)| {
+                h.mode == sealctl_core::sealed::Mode::OwnApproval && !own_keys.contains_key(&h.file_id)
+            })
             .map(|(_, h)| crate::store::own_item(&store, h))
             .collect::<Result<_>>()?;
-        let mut own_keys = BTreeMap::new();
         if !own.is_empty() {
             let mut body = approve::body("own");
             body.keys = own.clone();
             body.ctx = Some(ctx_n.clone());
+            let asked_in = self.st().generation;
             let reply = self.ask(body, ev, &desktop).await?;
-            for (item, key) in own.iter().zip(approve::keys_from(&reply, &own)?) {
+            let keys = approve::keys_from(&reply, &own)?;
+            // "Allow for this session": kept until the lock, only by the session that was asked
+            // and while it is Open (a once-open session keeps nothing)
+            if reply.grant.as_deref() == Some("session") {
+                let mut st = self.st();
+                if st.open && st.generation == asked_in {
+                    for (item, key) in own.iter().zip(&keys) {
+                        st.own_kept
+                            .insert((item.id.clone(), own_agent.clone()), copy_key(key));
+                    }
+                }
+            }
+            for (item, key) in own.iter().zip(keys) {
                 own_keys.insert(item.id.clone(), key);
             }
         }
@@ -1694,6 +1729,7 @@ impl Daemon {
             let mut st = self.st();
             let reset_credit = when(&st)?;
             st.allowed.clear();
+            st.own_kept.clear();
             st.answers_parts.clear();
             let was_open = std::mem::replace(&mut st.open, false);
             st.saved.lock_reason = match reason {
@@ -1825,6 +1861,7 @@ impl Daemon {
                 st.store_key = None;
                 st.keys.clear();
                 st.allowed.clear();
+                st.own_kept.clear();
                 st.mounted.clear();
                 // what step 3 found busy, for every status while Locked
                 if !reopened {

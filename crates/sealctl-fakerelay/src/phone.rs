@@ -524,6 +524,8 @@ pub enum Answer {
     Deny,
     /// Leave it unanswered.
     Ignore,
+    /// `own` requests with the first answer, every other kind with the second.
+    ForOwn(Box<Answer>, Box<Answer>),
 }
 
 impl Phone {
@@ -540,12 +542,18 @@ impl Phone {
             }
             _ => {
                 let place = sealctl_core::Place::Trusted;
+                let answer = match answer {
+                    Answer::ForOwn(own, _) if kind == RequestKind::Own => own.as_ref(),
+                    Answer::ForOwn(_, other) => other.as_ref(),
+                    a => a,
+                };
                 let d = match answer {
                     Answer::Session => Decision::Session { place },
                     Answer::Once => Decision::Once { place },
                     Answer::Remember => Decision::Remember { place },
                     Answer::Deny => Decision::Deny,
                     Answer::Ignore => return Ok(kind),
+                    Answer::ForOwn(..) => anyhow::bail!("ForOwn nested in ForOwn"),
                 };
                 let d = if req.level() >= 2 && !matches!(d, Decision::Deny) {
                     // level 2: the number is checked by the test through `answer_with_pick`

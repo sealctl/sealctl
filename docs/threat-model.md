@@ -35,6 +35,7 @@ machine when the phone approves. Wire formats and keys: [protocol.md](protocol.m
   the terminal); `unseal --all` is level 3: the number match, a signed plan the CLI cannot leave,
   and a two-hour delay away from a trusted place, announced on every paired machine and
   cancellable from any of them.
+- **An own-approval key kept for a session.** An `own` card offers "Allow once" first and "Allow for this session" second; the second is an explicit choice on the phone. The daemon then holds that one key in memory until the lock, like the store key, and uses it without asking only for the same agent (or no agent) that was allowed. A person who wants every use approved keeps answering "Allow once".
 - **Losing the phone or the machine.** The 24 words open every object (`sealctl recover`), and
   a phone restored from the same words has the same keys and pairings.
 
