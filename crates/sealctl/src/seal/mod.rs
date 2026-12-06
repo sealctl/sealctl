@@ -267,6 +267,9 @@ pub fn seal_volume_given(
             None => volume::default_mountpoint(kind, name)?,
         },
         manual,
+        boot: false,
+        owner: None,
+        mode: None,
     };
     // The marker is on the volume before its passphrase changes, and goes again when the
     // change fails or is undone: a sparse bundle's id is random, and the key (from the words or

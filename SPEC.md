@@ -372,7 +372,7 @@ On any lock the daemon, in this order:
 
 1. wipes the store key, decrypted SSH keys, own-approval keys and the per-agent session allowances;
 2. runs on-lock backups with the backup keys it still holds (skipped with `--no-backup`, after a lock message `words`, and on unpairing), at most 15 minutes in total: restic still running at the limit, or when the daemon exits, is stopped, since it holds the backup key and the storage credentials (SIGINT, so it removes its repository lock, then SIGKILL after 10 seconds);
-3. unmounts volumes; a volume one of the user's processes holds is reported busy at once, with that process (`lsof -F pcn <mountpoint>` on macOS, `fuser -vm` on Linux); an unmount refused while no such process can be named is tried again for up to 10 seconds (macOS services such as Spotlight or fseventsd can hold a volume for some seconds after a mount, a write or a backup reading it, and let go by themselves), so a lock right after a backup still closes the volume, and a volume refused for longer is reported busy; so is a volume whose state cannot be read (`Volume <name> could not be checked: …`, e.g. `hdiutil info` failing), never passed over as closed (a sparse bundle counts as closed only when three reads of `hdiutil info`, 100 ms apart, all leave it out: while other images attach or detach, one read can leave out an attached image); both are retried every 60 seconds until it closes or a session opens, with a status each time the busy list changes; `sealctl lock --force` force-unmounts;
+3. unmounts volumes (never a boot volume, 13.1); a volume one of the user's processes holds is reported busy at once, with that process (`lsof -F pcn <mountpoint>` on macOS, `fuser -vm` on Linux); an unmount refused while no such process can be named is tried again for up to 10 seconds (macOS services such as Spotlight or fseventsd can hold a volume for some seconds after a mount, a write or a backup reading it, and let go by themselves), so a lock right after a backup still closes the volume, and a volume refused for longer is reported busy; so is a volume whose state cannot be read (`Volume <name> could not be checked: …`, e.g. `hdiutil info` failing), never passed over as closed (a sparse bundle counts as closed only when three reads of `hdiutil info`, 100 ms apart, all leave it out: while other images attach or detach, one read can leave out an attached image); both are retried every 60 seconds until it closes or a session opens, with a status each time the busy list changes; `sealctl lock --force` force-unmounts;
 4. wipes the backup and volume keys;
 5. sends a status (`locked`, with any busy volumes) and closes the machine socket. When that status (or one after a busy volume closed) fails, the daemon sends it again every minute until the phone has heard the session is Locked with the volumes still busy. Every status while Locked carries the busy volumes.
 
@@ -640,6 +640,7 @@ The helpers print values by design, to the program that called them. Inside an a
 | `sealctl volume open <name>`, `sealctl volume close <name> [--force]` | Mount or unmount one volume |
 | `sealctl volume import <name> <image path or APFS volume (name, UUID or disk)> [--kind] [--mountpoint]` | Alias of `sealctl seal volume` (section 18.2): registers a volume already sealed with these words, or takes over one of the user's own |
 | `sealctl volume rm <name> [--delete-data]` | Forgets it; `--delete-data` destroys it after typing the name |
+| `sealctl volume create … --boot [--owner user:group] [--mode 0750]`, `sealctl volume boot enable\|disable <name>` | Linux: unlocked at boot after a phone approval, kept mounted across locks (13.1) |
 | `sealctl backup init <name> --from <volume or folder> --repo <base URL> [-e VAR=value]...` | Section 14 |
 | `sealctl backup run [<name>...] [--all] [--if-open] [--quiet]` | Back up now; `--if-open` skips silently when Locked (for the schedule) |
 | `sealctl backup snapshots <name> [--json]`, `restore <name> --target <dir> [--snapshot latest] [--include P]...`, `check <name> [--read-data <pct>]` | restic with the backup key |
@@ -667,7 +668,7 @@ The `ai` module installs a skill, hooks and deny rules per agent (docs/ai-agents
 - **Claude Code hooks** in `~/.claude/settings.json` (events `UserPromptSubmit`, `PreToolUse` for `Bash|Write|Edit|MultiEdit|Read|Grep|NotebookEdit`, `SessionStart`), command `<stable sealctl path> hook claude`, timeout 15 s.
 - **Denials** (all agents with hooks, and Claude Code `permissions.deny`):
   - reading anything under the store folder, `*.sealed`, `machine.json`, `~/.local/state/sealctl/`;
-  - `sealctl secret get`, `sealctl recover`, `sealctl aws credentials`, `sealctl git credential`, the `seal` aliases (`sealctl secret import-env`, `sealctl volume import`, `sealctl ssh import`), `sealctl buy`, `sealctl unpair`, `sealctl seal`, `sealctl unseal`, `sealctl project trust`;
+  - `sealctl secret get`, `sealctl recover`, `sealctl aws credentials`, `sealctl git credential`, the `seal` aliases (`sealctl secret import-env`, `sealctl volume import`, `sealctl ssh import`), `sealctl buy`, `sealctl unpair`, `sealctl seal`, `sealctl unseal`, `sealctl project trust`, `sealctl volume boot` (enable, disable) and `sealctl volume boot-open`;
   - `git credential fill` and `git credential-<helper> get`, which print a stored token;
   - setting or removing the agent variables (`SEALCTL_AGENT=0 …`, `unset CLAUDECODE`, `env -u …`);
   - where git signs through sealctl (the `sealctl git setup` shim exists; elsewhere nothing here is denied, since the user may not sign at all), turning commit or tag signing off or pointing it away from sealctl, with the reason `turning off or redirecting git signing would skip the phone; only the user changes it. Commit as usual: the phone request is the approval.`: `git -c` or `--config-env` before the subcommand setting `commit.gpgsign` or `tag.gpgsign` to anything but true (`false`, `no`, `off`, `0`, empty; keys in any case), `gpg.format` to anything but `ssh`, or `gpg.ssh.program` or `user.signingkey` at all; `--no-gpg-sign` on any subcommand and `git tag --no-sign` (also abbreviated, as git accepts); `git config` in any scope or `--file` setting those keys the same way, `--unset`/`--unset-all` or `git config unset` of them, removing or renaming the sections `commit`, `tag`, `gpg`, `gpg.ssh` or `user`, and `--edit`; an alias whose value turns signing off; `GIT_CONFIG_KEY_<n>` naming one of those keys (read with its `GIT_CONFIG_VALUE_<n>` when set alongside) or `GIT_CONFIG_PARAMETERS` naming one, as assignments, `env`, `export` or `setenv`; and `sealctl git setup --undo`. Reading config (`git config --get`, `-l`, `get`, `list`, a key alone), `git commit -S`, `git tag -s`, `git log --show-signature`, other `-c` settings and setting the keys to sealctl's values are allowed. Matched like the sealctl subcommands below, through wrappers, `sh -c`, `eval` and `$(…)`;
@@ -699,9 +700,72 @@ The `ai` module installs a skill, hooks and deny rules per agent (docs/ai-agents
 
 - Passphrase: `hex(volume key)`, through stdin only (protocol.md, Keys as text).
 - Every volume also gets `<mount>/.sealctl/volume.id`.
-- Volumes without `--manual` mount when the session opens and unmount when it locks.
+- Volumes without `--manual` mount when the session opens and unmount when it locks. Boot volumes (13.1) do neither.
 - A busy volume names the process: `Volume safe is busy: node (pid 4211) has files open.`
 - `sealctl volume close`, `lock` and the other commands that close a volume treat a refused unmount the same way (section 6.5, step 3): reported at once when a process of the user's holds the volume, tried again for up to 10 seconds when none can be named.
+
+### 13.1 Boot volumes (Linux)
+
+For a headless server: a LUKS volume that is unlocked at every boot after one tap on the phone, with nobody logged in, and stays mounted until it is closed on purpose, so a service can keep its data on it.
+
+| Command | Does |
+| --- | --- |
+| `sealctl volume create <name> --kind luks --path P --mountpoint M --boot [--owner user:group] [--mode 0750]` | Creates and mounts the volume as usual, then `boot enable` |
+| `sealctl volume boot enable <name> [--owner user:group] [--mode 0750]` | Marks the volume `boot` in its definition and installs its system unit and sudoers file (below). Refused inside an AI agent |
+| `sealctl volume boot disable <name>` | Clears `boot` and removes the unit and the sudoers file; the volume stays mounted until `volume close`. Refused inside an AI agent |
+| `sealctl volume boot-open <name>` (hidden) | What the unit runs at boot (below) |
+
+- **Linux with systemd only**, LUKS volumes only: elsewhere `boot enable` exits 2 (`Boot volumes need Linux with systemd and a LUKS volume.`). The image path and mountpoint must be plain paths (letters, digits, `.`, `_`, `-`, `/`), since they go into the sudoers file.
+- **Installing needs root.** `boot enable` writes three files into `~/.config/sealctl/boot/` and, on a terminal, installs them with `sudo` (which asks for the password); without a terminal it prints the same commands for the user to run as root. The commands:
+  - `sudo install -m 0644 <staged> /etc/systemd/system/sealctl-volume@<name>.service` and `/etc/systemd/system/sealctl-volumes.target`;
+  - `sudo visudo -cf <staged sudoers>`, then `sudo install -m 0440 <staged> /etc/sudoers.d/sealctl-volume-<name>`;
+  - `sudo install -d -o <user> -g <group> <mountpoint>` (a mountpoint under `/srv` is root's);
+  - `sudo systemctl daemon-reload`, `sudo systemctl enable sealctl-volume@<name>.service sealctl-volumes.target`.
+  A unit `sealctl-volume@<name>.service` that runs as another user is refused (`… belongs to <user>`).
+- **The unit** (a full unit per volume, so `User=` can differ between volumes):
+
+  ```ini
+  [Unit]
+  Description=sealctl volume <name>, unlocked after an approval on the phone
+  Wants=network-online.target
+  After=network-online.target
+  Before=sealctl-volumes.target
+
+  [Service]
+  Type=oneshot
+  RemainAfterExit=yes
+  User=<user>
+  Group=<group>
+  Environment=HOME=<home>
+  ExecStart=<sealctl> volume boot-open <name>
+  ExecStop=<sealctl> volume close <name>
+  TimeoutStartSec=infinity
+  TimeoutStopSec=90
+
+  [Install]
+  WantedBy=multi-user.target sealctl-volumes.target
+  ```
+
+  `sealctl-volumes.target` (`After=network-online.target`, `WantedBy=multi-user.target`) is what other units order after: `After=sealctl-volumes.target` waits for every boot volume, `Requires=` plus `After=sealctl-volume@<name>.service` for one, and stops that service when the volume is closed. Nothing else waits: the rest of the boot goes on while the phone is asked. No user session and no lingering user manager are needed.
+- **`boot-open`** runs without the daemon (no user session at boot): it asks the phone itself with a `keys` request for that volume's key only (protocol.md: `keys` from a Locked machine is One tap), `ctx.subject` `{"k": "volume", "n": <name>}`, `ctx.cmd` `sealctl volume boot-open <name> (at boot)`, and `ctx.user` naming the machine. The key is used for this mount and wiped when the command ends; no session opens. Then `sudo -n cryptsetup open`, `sudo -n mount`, and, when set, `sudo -n chown <owner>` and `sudo -n chmod <mode>` on the mountpoint root, and exit 0.
+  - Declined on the phone: exit 4, the unit fails (`systemctl status` shows `Declined on your phone.`); `sudo systemctl restart sealctl-volume@<name>` or `sealctl volume open <name>` asks again.
+  - No answer, the relay not reachable yet (network still coming up), or a busy relay: it asks again after 30 seconds, doubling to at most 10 minutes between requests, until an answer.
+  - A wrong key or a definition that does not match the volume: exit 10, no retry.
+  - `sudo` asking for a password: exit 8, `sudo needs a password for <command>; install the sudoers file: sealctl volume boot enable <name>`.
+  - Already mounted: exit 0 at once.
+- **The sudoers file** allows exactly the commands `boot-open` and the unit's stop run, with their arguments, as root, without a password, for that user (Debian paths shown; `boot enable` writes the paths it finds):
+
+  ```
+  <user> ALL=(root) NOPASSWD: /usr/sbin/cryptsetup open --type luks2 --key-file=- <path> sealctl-<name>, \
+      /usr/sbin/cryptsetup close sealctl-<name>, /usr/bin/mount /dev/mapper/sealctl-<name> <mountpoint>, \
+      /usr/bin/umount <mountpoint>, /usr/bin/chown <owner> <mountpoint>, /usr/bin/chmod <mode> <mountpoint>
+  ```
+
+  The `chown` and `chmod` entries are there only with `--owner` and `--mode`.
+- **Kept mounted.** A boot volume is never mounted by a session `open` and never closed by a lock, the idle allowance, the hard stop or `sealctl lock --force` (step 3 of 6.5 passes over it and never reports it busy); `sealctl volume close`, `volume rm` (after a close) and the unit's stop at shutdown close it. `sealctl volume ls` and `sealctl status` show it as `mounted (boot)` or `closed (boot)`.
+- **Owner and mode.** `--owner user:group` and `--mode` (octal, e.g. `0750`) are applied to the mountpoint root after each mount, so a service account can use the data while the volume and its key belong to the login user. They are kept in the volume's definition (`owner`, `mode`).
+- **Threat model.** While mounted the volume key lives in the kernel (dm-crypt), as for any mounted LUKS volume, and the files are plain to root and to the owner; a boot volume stays that way across locks by design. The control is the approval on the phone at each boot: a stolen disk or a machine booted elsewhere gets nothing without it.
+- Tests: `boot-open` against the fake relay with stand-ins for `sudo` and `cryptsetup` (one `keys` request, never `open`; `sudo -n` with the exact arguments of the sudoers file; decline exits 4; owner and mode applied); a lock leaves a boot volume alone; the unit, target and sudoers texts; `boot enable` without a terminal prints the commands and changes no system file; agents are refused. On Linux CI, with password-less `sudo` and `cryptsetup`: a real LUKS file created, closed, opened by `boot-open`, kept through `sealctl lock`, closed by `volume close`.
 
 ## 14. Backups
 

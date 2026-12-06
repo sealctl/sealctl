@@ -19,7 +19,7 @@ program gets the key while the agent sees only `****`.
    * `sealctl run` replaces secret values with `****` in everything the program prints, whenever
      it runs inside an agent or its output isn't a terminal.
    * `secret get`, `recover`, `seal`, `unseal`, `buy` (its intent and feedback questions too),
-     `unpair`, `project trust`, `scan` and `migrate` refuse inside an agent (exit 8; detected
+     `unpair`, `project trust`, `scan`, `migrate` and `volume boot` refuse inside an agent (exit 8; detected
      by the environment variables agents set: `CLAUDECODE`, `CODEX_THREAD_ID`, `GEMINI_CLI`,
      `QWEN_CODE`, `COPILOT_AGENT_SESSION_ID`, `OPENCODE`, `AI_AGENT`, …; force with
      `SEALCTL_AGENT=1`). `SEALCTL_AGENT=0` turns detection off,

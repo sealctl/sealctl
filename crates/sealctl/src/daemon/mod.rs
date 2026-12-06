@@ -838,7 +838,7 @@ impl Daemon {
     fn open_items(store: &Store) -> Result<Vec<RequestItem>> {
         let mut items = vec![store.request_item()?];
         for v in Volume::list()? {
-            if !v.manual {
+            if v.auto() {
                 items.push(v.request_item());
             }
         }
@@ -1007,7 +1007,7 @@ impl Daemon {
         let vols: Vec<Volume> = Volume::list()
             .unwrap_or_default()
             .into_iter()
-            .filter(|v| !v.manual)
+            .filter(|v| v.auto())
             .collect();
         for v in vols {
             let key = {
@@ -1396,6 +1396,26 @@ impl Daemon {
         Ok((keys, reply.w.unwrap_or_default()))
     }
 
+    /// `keys` for a boot volume at boot (SPEC 13.1), in `boot-open`'s own process: always a
+    /// `keys` request for these items, whatever the session's state; the keys go to the command
+    /// that asked and are never kept.
+    pub async fn op_keys_only(
+        self: &Arc<Self>,
+        items: Vec<RequestItem>,
+        subject: Option<(String, String)>,
+        cmd: &str,
+        ev: &Events,
+        desktop: &Desktop,
+    ) -> Result<(Vec<ObjectKey>, String)> {
+        let ctx = self.context(None, cmd, "", subject).await;
+        let mut body = approve::body("keys");
+        body.keys = items.clone();
+        body.ctx = Some(ctx);
+        let reply = self.ask(body, ev, desktop).await?;
+        let keys = approve::keys_from(&reply, &items)?;
+        Ok((keys, reply.w.unwrap_or_default()))
+    }
+
     /// `store`: write or rename a secret with the store key.
     pub async fn op_store(self: &Arc<Self>, req: &Value, ev: &Events) -> Result<Value> {
         self.expire();
@@ -1772,7 +1792,8 @@ impl Daemon {
             .into_iter()
             .filter(|v| match only {
                 Some(names) => names.contains(&v.name),
-                None => !v.manual || self.st().mounted.contains(&v.name),
+                // never a boot volume (SPEC 13.1): only `volume close` and shutdown close it
+                None => v.auto() || (!v.boot && self.st().mounted.contains(&v.name)),
             })
             .collect();
         for v in mounted {
@@ -2360,7 +2381,16 @@ impl Daemon {
                         req["subject"]["n"].as_str().unwrap_or("").to_string(),
                     )
                 });
-                let (keys, words) = self.op_keys(items, subject, &ev, &desktop).await?;
+                // `only`: a boot volume's key, asked by `boot-open` in its own process
+                let (keys, words) = if req["only"].as_bool() == Some(true) {
+                    if !self.inproc {
+                        return Err(fail(exit::USAGE, "keys only: not over the socket"));
+                    }
+                    self.op_keys_only(items, subject, req["cmd"].as_str().unwrap_or(""), &ev, &desktop)
+                        .await?
+                } else {
+                    self.op_keys(items, subject, &ev, &desktop).await?
+                };
                 let out: Vec<String> = keys.iter().map(|k| k.b64u().to_string()).collect();
                 Ok(json!({"keys": out, "words": words}))
             }

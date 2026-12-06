@@ -365,7 +365,7 @@ Request kinds (`why`):
 | `why` | Sent when | Level of asking | Confirmation level |
 | --- | --- | --- | --- |
 | `open` | The session is Locked and something needs a key, or `sealctl open` | Automatic or One tap, by the levels of asking | 1 |
-| `keys` | The session is Open and needs a key it does not hold: a new object, a volume opened later | Automatic while the phone is unlocked and this machine's session is Open by its last status; otherwise One tap | 1; 2 with `ctx.subject` `{"k": "machine", "n": "seal"}` (`sealctl seal` taking over an object the user already has) |
+| `keys` | The session is Open and needs a key it does not hold: a new object, a volume opened later; or a boot volume at boot (SPEC 13.1), whatever the session's state, with `ctx.subject` `{"k": "volume", "n": <name>}` | Automatic while the phone is unlocked and this machine's session is Open by its last status; otherwise One tap | 1; 2 with `ctx.subject` `{"k": "machine", "n": "seal"}` (`sealctl seal` taking over an object the user already has) |
 | `agent` | The session is Open and an agent uses a secret for the first time in a repository | Automatic when the answer is remembered; otherwise One tap | 1 |
 | `own` | An `--own-approval` secret is used | One tap, every time | 1 |
 | `rewrap` | The phone key changed: the machine asks for old and new keys of everything it holds | In the app, one machine at a time | 2 |

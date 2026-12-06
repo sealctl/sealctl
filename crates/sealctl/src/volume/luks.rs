@@ -55,6 +55,36 @@ fn is_mounted(mp: &Path) -> Result<bool> {
     }))
 }
 
+/// Makes the mountpoint; one in a folder of root's (`/srv`) is made with `sudo`, owned by the
+/// user.
+fn ensure_mountpoint(mp: &Path) -> Result<()> {
+    match std::fs::create_dir_all(mp) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            check(
+                sudo()
+                    .args(["install", "-d", "-o", &users_uid(), "-g", &users_gid()])
+                    .arg(mp)
+                    .output()?,
+                "install -d",
+            )?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The owner and mode the definition gives the mountpoint root (SPEC 13.1), after a mount.
+fn set_owner(v: &Volume) -> Result<()> {
+    if let Some(o) = &v.owner {
+        check(sudo().args(["chown", o]).arg(&v.mountpoint).output()?, "chown")?;
+    }
+    if let Some(m) = &v.mode {
+        check(sudo().args(["chmod", m]).arg(&v.mountpoint).output()?, "chmod")?;
+    }
+    Ok(())
+}
+
 fn mapper_open(v: &Volume) -> bool {
     Path::new("/dev/mapper").join(mapper_name(v)).exists()
 }
@@ -111,7 +141,7 @@ impl Backend for Luks {
         );
         // Make the new filesystem's root owned by the user.
         let res = res.and_then(|_| {
-            std::fs::create_dir_all(&v.mountpoint)?;
+            ensure_mountpoint(&v.mountpoint)?;
             check(
                 sudo().arg("mount").arg(&dev).arg(&v.mountpoint).output()?,
                 "mount",
@@ -171,18 +201,16 @@ impl Backend for Luks {
                 "cryptsetup open (wrong key?)",
             )?;
         }
-        let mounted = std::fs::create_dir_all(&v.mountpoint)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| {
-                check(
-                    sudo()
-                        .arg("mount")
-                        .arg(format!("/dev/mapper/{mapper}"))
-                        .arg(&v.mountpoint)
-                        .output()?,
-                    "mount",
-                )
-            });
+        let mounted = ensure_mountpoint(&v.mountpoint).and_then(|_| {
+            check(
+                sudo()
+                    .arg("mount")
+                    .arg(format!("/dev/mapper/{mapper}"))
+                    .arg(&v.mountpoint)
+                    .output()?,
+                "mount",
+            )
+        });
         if let Err(e) = mounted {
             // don't leave the decrypted device open behind a failed mount
             if opened_now {
@@ -190,7 +218,7 @@ impl Backend for Luks {
             }
             return Err(e);
         }
-        Ok(())
+        set_owner(v)
     }
 
     fn lock(&self, v: &Volume, force: bool) -> Result<()> {
@@ -556,6 +584,9 @@ mod tests {
             check: "old-check".into(),
             mountpoint: dir.path().join("mnt"),
             manual: true,
+            boot: false,
+            owner: None,
+            mode: None,
         };
         super::import_token(&v, &v.id_file()).unwrap();
         for round in 0..3 {
