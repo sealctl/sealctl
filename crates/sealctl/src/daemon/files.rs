@@ -891,21 +891,67 @@ fn writer_of(pipe: (u64, u64), me: i32) -> Option<Writer> {
 /// it, and reads what that program writes until it closes the pipe. `None` when no program holds
 /// the pipe to write (end of file at once), or what was written cannot be taken in (the user is
 /// told why).
+///
+/// While the probe holds the pipe open to read, a program that opens it to write gets in at once
+/// instead of waiting (there is a reader), and once the probe closes, what it then writes has no
+/// reader and is lost (`EPIPE`). So the probe reads once more as the last thing before it closes,
+/// and after closing looks for a program still holding the pipe to write: one there came in during
+/// that last moment, and the probe opens the pipe again for it before it writes.
 fn probe(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Option<Captured> {
+    // a few rounds at most: each one after the first means a writer came in as the probe closed
+    for _ in 0..4 {
+        match probe_once(d, ctl, pipe) {
+            Probe::Got(c) => return Some(c),
+            Probe::Nothing => return None,
+            Probe::Again if ctl.stopped() => return None,
+            Probe::Again => {}
+        }
+    }
+    // still one there: it is left to the next wake (2 seconds)
+    None
+}
+
+/// What one look at the pipe found.
+enum Probe {
+    Got(Captured),
+    Nothing,
+    /// A program held the pipe to write when the probe had closed it: look again at once.
+    Again,
+}
+
+/// Tests only (`test-hooks`): while the file `test-probe-pause` is in the state folder, a probe
+/// that read end of file stops there (the pipe still open to read), after writing
+/// `test-probe-paused`, so a test can open the pipe to write in that moment.
+fn test_probe_pause() {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(dir) = paths::state_dir() {
+        let pause = dir.join("test-probe-pause");
+        if pause.exists() {
+            let _ = std::fs::write(dir.join("test-probe-paused"), b"");
+            let until = Instant::now() + Duration::from_secs(30);
+            while pause.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn probe_once(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Probe {
     let me = std::process::id() as i32;
-    let fd = nix::fcntl::open(
+    let Ok(fd) = nix::fcntl::open(
         &ctl.entry.path,
         OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
-    )
-    .ok()?;
+    ) else {
+        return Probe::Nothing;
+    };
     let mut f = std::fs::File::from(fd);
     // only sealctl's pipe; anything else put at the path is closed untouched
     if !f
         .metadata()
         .is_ok_and(|m| m.file_type().is_fifo() && (m.dev(), m.ino()) == pipe)
     {
-        return None;
+        return Probe::Nothing;
     }
     // room for the largest value and one read more, so the bytes never move in memory
     let mut got = Zeroizing::new(Vec::with_capacity(files::MAX_SIZE as usize + 4096));
@@ -917,11 +963,36 @@ fn probe(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Option<Captured> {
             r => break r,
         }
     };
+    let first = match first {
+        Ok(0) => {
+            test_probe_pause();
+            // the last read before closing: a program that opened the pipe to write since the
+            // first one (this read end let it in) is seen here, by what it wrote or by holding it
+            let last = loop {
+                match f.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    r => break r,
+                }
+            };
+            if matches!(last, Ok(0)) {
+                drop(f);
+                // one that came in between that read and the close holds the pipe to write with
+                // no reader: open it again before that program writes
+                return if reader::writers(pipe.0, pipe.1, me).is_empty() {
+                    Probe::Nothing
+                } else {
+                    Probe::Again
+                };
+            }
+            last
+        }
+        r => r,
+    };
     match first {
-        Ok(0) => return None,
+        Ok(0) => return Probe::Nothing,
         Ok(n) => got.extend_from_slice(&buf[..n]),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(_) => return None,
+        Err(_) => return Probe::Nothing,
     }
     // who writes, while it still holds the pipe (one that wrote and closed at once is gone)
     let writer = writer_of(pipe, me);
@@ -933,14 +1004,14 @@ fn probe(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Option<Captured> {
     let until = Instant::now() + TAKE_LIMIT;
     loop {
         if ctl.stopped() {
-            return None;
+            return Probe::Nothing;
         }
         match f.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if got.len() + n > files::MAX_SIZE as usize {
                     not_sealed(d, ctl, &by, writer.as_ref(), "it is over 64 KiB");
-                    return None;
+                    return Probe::Nothing;
                 }
                 got.extend_from_slice(&buf[..n]);
             }
@@ -953,12 +1024,12 @@ fn probe(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Option<Captured> {
                         writer.as_ref(),
                         "it did not finish writing within 30 seconds",
                     );
-                    return None;
+                    return Probe::Nothing;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => return Probe::Nothing,
         }
     }
     shared |= !reader::holders(pipe.0, pipe.1, me).is_empty();
@@ -971,13 +1042,13 @@ fn probe(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Option<Captured> {
             writer.as_ref(),
             "another program read it at the same time",
         );
-        return None;
+        return Probe::Nothing;
     }
     // opened and closed without writing: nothing new
     if got.is_empty() {
-        return None;
+        return Probe::Nothing;
     }
-    Some(Captured { value: got, writer })
+    Probe::Got(Captured { value: got, writer })
 }
 
 /// How the new value came.

@@ -611,6 +611,35 @@ fn a_tool_writing_the_pipe_has_its_new_value_sealed() {
     assert_eq!(out, newer);
 }
 
+/// A program that opens the pipe to write while a probe holds it open to read gets in without
+/// waiting, and writes before the probe would wait for it: what it writes is taken in, not lost
+/// when the probe closes. The test hook stops a probe at its end of file, pipe still open, while
+/// the program writes.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_writer_let_in_by_a_probe_is_not_lost() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    let state = env.h().join("s/sealctl");
+    let pause = state.join("test-probe-pause");
+    let paused = state.join("test-probe-paused");
+    std::fs::write(&pause, b"").unwrap();
+    // a probe (one every 2 seconds) stops at its end of file with the pipe open to read
+    assert!(until(30, || paused.exists()), "a probe paused");
+    let new = canary();
+    let before = sealed(&env);
+    let ((code, _, err), _) = env.with_phone(Answer::Session, || {
+        // the pipe has a reader: this program does not wait in open, it writes and ends
+        let r = read_with(&env, &path, &format!(r#"printf %s {new} > "$F""#), false).wait(30);
+        std::fs::remove_file(&pause).unwrap();
+        assert!(until(30, || sealed(&env) != before), "{:?}", ls(&env));
+        r
+    });
+    assert_eq!(code, 0, "{err}");
+    let (_, out, _) = env.with_phone(Answer::Session, || read(&env, &path).wait(20)).0;
+    assert_eq!(out, new);
+}
+
 /// A plain file put in the pipe's place, by a rename over it or by a delete and a create: it is
 /// sealed once approved, removed, and the pipe is put back.
 #[test]
