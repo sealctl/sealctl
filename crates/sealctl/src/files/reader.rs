@@ -168,7 +168,7 @@ pub fn holders(_dev: u64, _ino: u64, _except: i32) -> Vec<i32> {
 
 /// Programs that run a script named by their first argument: the reader is then the script
 /// (`python3 /usr/local/bin/twine upload`), as for AWS CLI v1 in SPEC 10.6.
-fn is_interpreter(name: &str) -> bool {
+pub(crate) fn is_interpreter(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let n = n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     matches!(
@@ -216,20 +216,38 @@ pub fn program(p: &Proc) -> std::path::PathBuf {
     }
 }
 
-/// Whether `p` is one of `readers`: by the executable the kernel ran (its name, or its full path
-/// when the list gives one), never `argv[0]`; an interpreter counts only with the listed script.
+/// Whether `p` is one of `readers`, with no folder to resolve a relative script in.
+#[cfg(test)]
 pub fn listed(readers: &[String], p: &Proc) -> bool {
+    listed_in(readers, p, None)
+}
+
+/// Whether `p` is one of `readers`: by the executable the kernel ran (its name, or its full path
+/// when the list gives one), never `argv[0]`. An interpreter counts only with the listed script,
+/// never by itself; a relative script is found from the reader's folder `cwd` (none: it matches
+/// no full path).
+pub fn listed_in(readers: &[String], p: &Proc, cwd: Option<&Path>) -> bool {
     let Some(exe) = p.exe.as_deref() else {
         return false;
     };
+    let name = exe.file_name().and_then(|n| n.to_str());
+    let interp = name.is_some_and(is_interpreter);
     let script = script(p);
+    let script_path = script.and_then(|s| {
+        let s = Path::new(s);
+        let s = if s.is_absolute() {
+            s.to_path_buf()
+        } else {
+            cwd?.join(s)
+        };
+        std::fs::canonicalize(s).ok()
+    });
     readers.iter().any(|r| {
         if r.contains('/') {
             let want = std::fs::canonicalize(r).unwrap_or_else(|_| r.into());
-            exe == want || script.is_some_and(|s| std::fs::canonicalize(s).is_ok_and(|s| s == want))
+            (!interp && exe == want) || script_path.as_deref() == Some(want.as_path())
         } else {
-            exe.file_name().and_then(|n| n.to_str()) == Some(r.as_str())
-                || script.is_some_and(|s| base(s) == r)
+            (!interp && name == Some(r.as_str())) || script.is_some_and(|s| base(s) == r)
         }
     })
 }
@@ -315,6 +333,27 @@ mod tests {
         for (proc, want) in cases {
             assert_eq!(trimmed(&proc), want, "{proc:?}");
         }
+    }
+
+    #[test]
+    fn an_interpreter_counts_only_with_its_script_found_from_the_readers_folder() {
+        // listed by itself, an interpreter is no reader: it would run anything
+        let py = vec!["python3".to_string()];
+        assert!(!listed(
+            &py,
+            &p("/usr/bin/python3", &["python3", "-c", "print(1)"])
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let script = dir.path().join("reader.py");
+        std::fs::write(&script, "").unwrap();
+        std::fs::write(other.path().join("reader.py"), "").unwrap();
+        let by_path = vec![script.display().to_string()];
+        let rel = p("/usr/bin/python3", &["python3", "reader.py"]);
+        assert!(listed_in(&by_path, &rel, Some(dir.path())));
+        // the same name in another folder is another script
+        assert!(!listed_in(&by_path, &rel, Some(other.path())));
+        assert!(!listed_in(&by_path, &rel, None));
     }
 
     #[test]

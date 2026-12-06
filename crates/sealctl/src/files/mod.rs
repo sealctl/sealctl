@@ -339,6 +339,23 @@ fn too_big(shown: &str) -> anyhow::Error {
 }
 
 /// Overwrites the plain file at `path` with zeros, to its length, then removes it.
+/// Overwrites the file with zeros and removes it, only while it still holds `sealed`, the bytes
+/// that were sealed: a tool that wrote a newer file meanwhile (during the phone's approval) keeps
+/// it.
+pub fn zero_and_remove_sealed(path: &Path, sealed: &[u8]) -> Result<()> {
+    let now = read_plain(path)?;
+    if now.as_slice() != sealed {
+        return Err(fail(
+            exit::ERROR,
+            format!(
+                "{} changed while sealctl sealed it; it is left as it is. Run the command again.",
+                paths::tilde(path)
+            ),
+        ));
+    }
+    zero_and_remove(path)
+}
+
 pub fn zero_and_remove(path: &Path) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;

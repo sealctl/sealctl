@@ -57,6 +57,15 @@ fn target(o: &Opts, what: &str) -> Result<Target> {
     if readers.iter().any(|r| r.trim().is_empty()) {
         return Err(fail(exit::USAGE, "A reader is a program's name or path."));
     }
+    if let Some(r) = readers
+        .iter()
+        .find(|r| super::reader::is_interpreter(r.rsplit('/').next().unwrap_or(r)))
+    {
+        return Err(fail(
+            exit::USAGE,
+            format!("{r} runs any script. Name the script that reads the file: --reader <script>"),
+        ));
+    }
     if readers.is_empty() && !o.any_reader {
         return Err(fail(
             exit::USAGE,
@@ -105,7 +114,7 @@ pub fn import(o: Opts) -> Result<()> {
     let every_use = o.every_use || t.known.as_ref().is_some_and(|k| k.every_use);
     super::check_folder(&t.path)?;
     let value = super::read_plain(&t.path)?;
-    let mut list = Files::load()?;
+    let list = Files::load()?;
     // The name the catalogue or the path gives is this path's credential, and a secret this path
     // served before is replaced (a tool wrote a new file there); another secret named with
     // --secret is the user's.
@@ -117,7 +126,7 @@ pub fn import(o: Opts) -> Result<()> {
         ));
     }
     seal(&secret, &value, every_use, &t.shown)?;
-    super::zero_and_remove(&t.path)?;
+    super::zero_and_remove_sealed(&t.path, &value)?;
     super::make_pipe(&t.path)?;
     let e = Entry {
         path: t.path.clone(),
@@ -132,6 +141,8 @@ pub fn import(o: Opts) -> Result<()> {
         readers_line(&e),
         approval_words(&e)
     );
+    // read again: another file command may have changed it while the phone was asked
+    let mut list = Files::load()?;
     list.set(e);
     list.save()?;
     client::files_reload()?;
@@ -335,7 +346,7 @@ pub fn stop(path: &Path, keep: bool) -> Result<()> {
     term::refuse_agent("sealctl file stop")?;
     let path = super::absolute(path)?;
     let shown = paths::tilde(&path);
-    let (mut list, e) = served(&path)?;
+    let (_, e) = served(&path)?;
     let found = super::look(&path)?;
     let back = !keep && matches!(found, Found::Pipe(..) | Found::Missing);
     let value = if back {
@@ -345,13 +356,22 @@ pub fn stop(path: &Path, keep: bool) -> Result<()> {
     } else {
         None
     };
+    // read again after the phone's approval: another file command may have changed it
+    let mut list = Files::load()?;
     list.remove(&path);
     list.save()?;
     client::files_reload_if_running()?;
     match (found, value) {
         (Found::Pipe(..) | Found::Missing, Some(v)) => {
             // in place of the pipe at once: written beside it and renamed over it
-            paths::write_private(&path, &v)?;
+            if let Err(err) = paths::write_private(&path, &v) {
+                // the tool is not left with an unserved pipe: the path is served again
+                let mut list = Files::load()?;
+                list.set(e.clone());
+                list.save()?;
+                client::files_reload_if_running()?;
+                return Err(err.context(format!("{shown} is still served")));
+            }
             crate::status::count_given_out();
             eprintln!(
                 "Stopped serving {shown}; it is a plain file again (0600). {} stays in the store.",
@@ -399,7 +419,7 @@ pub fn renew(path: &Path, command: &[String]) -> Result<i32> {
                 let own =
                     Store::configured()?.header(&e.secret)?.mode == sealctl_core::sealed::Mode::OwnApproval;
                 seal(&e.secret, &value, own, &shown)?;
-                super::zero_and_remove(&path)?;
+                super::zero_and_remove_sealed(&path, &value)?;
                 super::make_pipe(&path)?;
                 Ok(true)
             }
@@ -414,6 +434,8 @@ pub fn renew(path: &Path, command: &[String]) -> Result<i32> {
             )),
         }
     })();
+    // read again: the command ran on this terminal for as long as it took
+    let mut list = Files::load()?;
     list.set(e.clone());
     list.save()?;
     client::files_reload()?;

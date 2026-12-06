@@ -291,7 +291,48 @@ pub fn start_time(_pid: i32) -> Option<u64> {
 
 /// Whether process `pid`, started at `start` ([`start_time`]), still runs.
 pub fn alive(pid: i32, start: u64) -> bool {
-    start_time(pid) == Some(start)
+    start_time(pid) == Some(start) && !ended(pid)
+}
+
+/// Linux keeps a process that ended until its parent reaps it (state `Z`, or `X` while it goes),
+/// with the same start time: it is not alive.
+#[cfg(target_os = "linux")]
+fn ended(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.get(s.rfind(')')? + 1..)?
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+        })
+        .is_some_and(|state| state == "Z" || state == "X")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ended(_pid: i32) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ended_tests {
+    use super::*;
+
+    #[test]
+    fn an_unreaped_child_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as i32;
+        let start = start_time(pid).unwrap();
+        // not reaped yet: its stat stays, state Z
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ended(pid) {
+            assert!(std::time::Instant::now() < deadline, "the child never ended");
+            std::thread::yield_now();
+        }
+        assert_eq!(start_time(pid), Some(start));
+        assert!(!alive(pid, start));
+        child.wait().unwrap();
+    }
 }
 
 /// The program a credential helper serves.

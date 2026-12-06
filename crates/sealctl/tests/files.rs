@@ -121,7 +121,9 @@ fn fake_reader(env: &Env) {
     let p = bin.join("fakereader");
     std::fs::write(
         &p,
-        "#!/bin/bash\nfor f in \"$@\"; do IFS= read -r -d '' v < \"$f\"; printf '%s' \"$v\"; done\n",
+        // with FR_MARK it writes its pid there just before it opens the first file, so a test
+        // knows it reached `open`
+        "#!/bin/bash\nfor f in \"$@\"; do [ -n \"$FR_MARK\" ] && { echo $$ > \"$FR_MARK.tmp\"; mv \"$FR_MARK.tmp\" \"$FR_MARK\"; FR_MARK=; }; IFS= read -r -d '' v < \"$f\"; printf '%s' \"$v\"; done\n",
     )
     .unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -349,9 +351,31 @@ fn two_readers_at_once_get_nothing_and_a_waiting_reader_is_served_after_a_restar
     import(&env, &path, &["--reader", "fakereader"]);
     // the daemon stops (it locks): readers wait in `open`
     stop_daemon(&env);
-    let one = read(&env, &path);
-    let two = read(&env, &path);
-    assert!(until(10, || one.started.exists() && two.started.exists()));
+    let marks: Vec<PathBuf> = (1..=2).map(|i| env.h().join(format!("at-open{i}"))).collect();
+    let one = read_with(
+        &env,
+        &path,
+        &format!(r#"FR_MARK="{}" fakereader "$F""#, marks[0].display()),
+        false,
+    );
+    let two = read_with(
+        &env,
+        &path,
+        &format!(r#"FR_MARK="{}" fakereader "$F""#, marks[1].display()),
+        false,
+    );
+    // each reader wrote its mark as the step before its `open`; on Linux the kernel also shows
+    // it waiting there for a writer
+    assert!(until(10, || marks.iter().all(|m| m.exists())));
+    #[cfg(target_os = "linux")]
+    for m in &marks {
+        let pid = std::fs::read_to_string(m).unwrap().trim().to_string();
+        assert!(
+            until(10, || std::fs::read_to_string(format!("/proc/{pid}/wchan"))
+                .is_ok_and(|w| w.contains("partner") || w.contains("fifo"))),
+            "reader {pid} waits in open"
+        );
+    }
     let ((), asked) = env.with_phone(Answer::Session, || {
         start_daemon(&env);
         let (c1, o1, _) = one.wait(20);

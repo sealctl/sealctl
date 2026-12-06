@@ -300,8 +300,16 @@ fn reload_now(d: &Arc<Daemon>, rt: tokio::runtime::Handle, wanted: Vec<Entry>) {
     let mut keep = Vec::new();
     for c in old {
         let same = wanted.contains(&c.entry);
+        // another pipe at the path (imported again before a check saw the old one go): this
+        // thread waits on the old one, so a new one serves the path
+        let moved = c.serving()
+            && matches!(
+                (*lock(&c.pipe), files::look(&c.entry.path)),
+                (Some(p), Ok(Found::Pipe(dev, ino))) if p != (dev, ino)
+            );
         // a path that stopped by itself (replaced, removed) stays so while it still is
         let still = same
+            && !moved
             && (c.serving() || {
                 let status = lock(&c.state).status.clone();
                 matches!(status, Status::Replaced | Status::Removed)
@@ -546,7 +554,7 @@ fn serve_one(
         cwd: cwd.as_deref(),
     };
     // a listed reader, or with --any-reader any program outside an agent
-    if !reader::listed(&e.readers, proc) && !(e.any_reader && agent.is_none()) {
+    if !reader::listed_in(&e.readers, proc, cwd.as_deref()) && !(e.any_reader && agent.is_none()) {
         let why = match agent {
             Some(a) if e.any_reader => format!("{a} runs it, and it is not a reader of this file"),
             _ => "not a reader of this file".to_string(),
@@ -561,6 +569,9 @@ fn serve_one(
         .and_then(|s| s.header(&e.secret))
         .is_ok_and(|h| h.mode == sealctl_core::sealed::Mode::OwnApproval);
     let every_use = e.every_use || own;
+    // the idle allowance and the hard stop are checked before any key use (SPEC 6.4), a read
+    // served from the window included
+    d.expire();
     let n = now();
     let (open, locks) = {
         let st = d.st();
@@ -678,10 +689,12 @@ fn serve_one(
     if let Err(why) = write_value(file, &value) {
         return refuse(d, ctl, &who, why);
     }
-    let locks = d.st().locks_begun;
+    // a lock that began while the phone was asked or the value was written ends the window
+    // before it opens
+    let unchanged = d.st().locks_begun == locks;
     let mut s = lock(&ctl.state);
     s.last_read = Some((now(), by.clone()));
-    if from_window {
+    if from_window || !unchanged {
         return;
     }
     s.window = (!every_use).then(|| Window {
