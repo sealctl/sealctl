@@ -6,17 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
-## 0.7.4 - unreleased
-
-### Fixed
-
-- Statuses no longer stop reaching the phone after a burst of uses with long command lines: a
-  status carries only the uses that fit its sealed size (the rest go with the next one), where
-  0.7.3 sent fifty whatever their size, so every status failed as too large, and the phone showed
-  the machine Locked while it was Open, until the daemon restarted.
-- Failing statuses are visible: the daemon log warns when they start (and hourly while they go
-  on), and while Open after 20 minutes `sealctl status` and `sealctl doctor` say the phone has not
-  heard from this machine, with the error; `status --json` has `statusProblem` and `phoneHeard`.
+## 0.7.4 - 2026-12-06
 
 ### Added
 
@@ -28,15 +18,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `--owner user:group` and `--mode` set the mountpoint root for a service account.
   `boot enable` installs the unit and a sudoers file for exactly the `cryptsetup` and `mount`
   commands it runs, with `sudo` on a terminal, or prints the commands to run as root.
-- "Allow for this session" on an own-approval card (with the app release that offers it): the daemon keeps that key until the lock, for the same agent, so signing commits or using that secret again asks nothing more in the session. "Allow once" still asks every time.
+- "Allow for this session" on a card for a key that asks on every use (with the app release
+  that offers it): the daemon keeps that key until the lock, for the same agent, so signing
+  commits or using that secret again asks nothing more in the session. "Allow once" still asks
+  every time.
 
 ### Changed
 
-- The agent skill (`sealctl ai install`) now covers every feature an agent can use or suggest — the session, secrets, `scan`, SSH keys and signing, git and AWS credentials, volumes, boot volumes, backups, seal, unseal, recover — and says which commands the agent runs and which it hands to the user, with the exit codes to expect.
+- The agent skill (`sealctl ai install`) now covers every feature an agent can use or suggest:
+  the session, secrets, `scan`, SSH keys and signing, git and AWS credentials, volumes, boot
+  volumes, backups, seal, unseal and recover. It says which commands the agent runs and which it
+  hands to the user, with the exit codes to expect.
 
 ### Fixed
 
-- The status `seq` in `machine.json` never goes back: a command saving an older copy of the file (a words change, a move to a new phone key) no longer sets the daemon's count back, after which the phone dropped every status as seen and showed the machine Locked while it was Open.
+- Statuses no longer stop reaching the phone after a burst of uses with long command lines: a
+  status carries only the uses that fit its sealed size (the rest go with the next one), where
+  0.7.3 sent fifty whatever their size, so every status failed as too large, and the phone showed
+  the machine Locked while it was Open, until the daemon restarted.
+- Failing statuses are visible: the daemon log warns when they start (and hourly while they go
+  on), and while Open after 20 minutes `sealctl status` and `sealctl doctor` say the phone has not
+  heard from this machine, with the error; `status --json` has `statusProblem` and `phoneHeard`.
+- The status and message counters in `machine.json` never go back: a command saving an older
+  copy of the file (a words change, a move to a new phone key) no longer sets the daemon's
+  count back.
 
 ## 0.7.3 - 2026-11-30
 
