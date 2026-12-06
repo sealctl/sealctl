@@ -24,6 +24,9 @@
 //! when something changes there, and when the daemon stops serving the path or exits.
 
 use std::collections::VecDeque;
+
+// libc is a dependency on macOS only; nix re-exports it everywhere
+use nix::libc;
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
