@@ -262,6 +262,7 @@ pub fn ls(json_out: bool) -> Result<()> {
                     "lastRead": st["lastRead"],
                     "lastBy": st["lastBy"],
                     "lastRefused": st["lastRefused"],
+                    "lastSealed": st["lastSealed"],
                 })
             })
             .collect();
@@ -284,6 +285,13 @@ pub fn ls(json_out: bool) -> Result<()> {
         if let (Some(t), Some(by)) = (st["lastRead"].as_str(), st["lastBy"].as_str()) {
             line.push_str(&format!(" · last read {} by {by}", short_time(t)));
         }
+        if let Some(s) = st["lastSealed"].as_object() {
+            line.push_str(&format!(
+                " · new file sealed {} from {}",
+                short_time(s.get("at").and_then(Value::as_str).unwrap_or("")),
+                s.get("by").and_then(Value::as_str).unwrap_or("")
+            ));
+        }
         if let Some(r) = st["lastRefused"].as_object() {
             let at = r.get("at").and_then(Value::as_str).unwrap_or("");
             let newer = st["lastRead"].as_str().is_none_or(|l| at > l);
@@ -304,7 +312,7 @@ pub fn ls(json_out: bool) -> Result<()> {
         println!("{line}");
     }
     eprintln!(
-        "A program that writes one of these paths waits. To let a tool write a new one: sealctl file renew <path> -- <command>"
+        "A tool that writes one of these paths has its new file sealed in place of the old one once your phone approves it."
     );
     Ok(())
 }
@@ -320,7 +328,6 @@ pub fn not_served() -> Vec<(String, String)> {
             let why = match st["state"].as_str().unwrap_or("") {
                 "serving" => return None,
                 "replaced" => "replaced by a plain file".to_string(),
-                "removed" => "the pipe was removed".to_string(),
                 other => other.strip_prefix("not served: ").unwrap_or(other).to_string(),
             };
             Some((paths::tilde(&e.path), why))

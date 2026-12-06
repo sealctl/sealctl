@@ -546,6 +546,21 @@ pub struct ValuesReq {
     /// agent: the program that asked for the signature). Never from the socket.
     #[serde(skip)]
     pub about: Option<crate::desktop::About>,
+    /// Seal this value as the one name asked for, in place of the value there, once the use is
+    /// approved; nothing is read then (a tool's new secret file, SPEC 28.2). Never from the
+    /// socket.
+    #[serde(skip)]
+    pub replace: Option<NewValue>,
+}
+
+/// A value to seal in place of a secret's; its bytes never show in `Debug`.
+#[derive(Clone, Default)]
+pub struct NewValue(pub Zeroizing<Vec<u8>>);
+
+impl std::fmt::Debug for NewValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NewValue({} bytes)", self.0.len())
+    }
 }
 
 impl Daemon {
@@ -1274,7 +1289,31 @@ impl Daemon {
             }
         }
         let mut out = Vec::new();
-        for (name, h) in &headers {
+        if let Some(new) = &req.replace {
+            let [(name, _)] = headers.as_slice() else {
+                return Err(fail(exit::USAGE, "one secret is replaced at a time"));
+            };
+            // under the store's write lock, with the header read under it (a rewrap may have
+            // moved it meanwhile), as `store set --force` and `store mv` write
+            let _writing = store.lock_writes()?;
+            let h = store.header(name)?;
+            if h.mode == sealctl_core::sealed::Mode::OwnApproval {
+                // the key this use was approved with: the same object, a new value
+                let k = own_keys.get(&h.file_id).context("own key")?;
+                store.write(name, h.mode, k, &h.words, &new.0, Some(&h.file_id))?;
+            } else {
+                let words = store.id_file()?.map(|f| f.words).unwrap_or_default();
+                store.write(
+                    name,
+                    sealctl_core::sealed::Mode::StoreKey,
+                    &store_key,
+                    &words,
+                    &new.0,
+                    None,
+                )?;
+            }
+        }
+        for (name, h) in headers.iter().filter(|_| req.replace.is_none()) {
             let v = if h.mode == sealctl_core::sealed::Mode::OwnApproval {
                 let k = own_keys.get(&h.file_id).context("own key")?;
                 store.read(name, k)?
@@ -1300,7 +1339,7 @@ impl Daemon {
             });
             st.status_dirty = true;
         }
-        self.count_used(out.len() as u64);
+        self.count_used(req.names.len() as u64);
         Ok(out)
     }
 

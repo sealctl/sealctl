@@ -527,32 +527,257 @@ fn at_most_six_requests_per_path_in_ten_minutes() {
     assert_eq!(out, value);
 }
 
+/// The last new value sealed at the first path, as `file ls` shows it: `(at, by)`.
+fn sealed(env: &Env) -> Option<(String, String)> {
+    let f = &ls(env)[0];
+    let s = f["lastSealed"].as_object()?;
+    Some((
+        s["at"].as_str().unwrap_or("").to_string(),
+        s["by"].as_str().unwrap_or("").to_string(),
+    ))
+}
+
+/// A tool that writes the served path (opens it and writes, as `printf > file` does): it waits in
+/// `open` until the daemon lets it in, what it writes is sealed in place of the secret once the
+/// phone approves it as a use (Locked: the session opens), and the next reader gets it.
 #[test]
-fn a_pipe_replaced_by_a_file_is_no_longer_served() {
+fn a_tool_writing_the_pipe_has_its_new_value_sealed() {
     let (env, path, value) = machine();
     import(&env, &path, &["--reader", "fakereader"]);
-    // a tool's own login puts a plain file there
-    std::fs::remove_file(&path).unwrap();
+    lock(&env);
     let new = canary();
-    std::fs::write(&path, &new).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let ((code, _, err), asked) = env.with_phone(Answer::Session, || {
+        let w = read_with(&env, &path, &format!(r#"printf %s {new} > "$F""#), false);
+        let r = w.wait(30);
+        assert!(until(20, || sealed(&env).is_some()), "{:?}", ls(&env));
+        r
+    });
+    assert_eq!(code, 0, "the tool's write went through: {err}");
+    assert_eq!(asked, vec!["Open"]);
+    assert!(is_pipe(&path), "still sealctl's pipe");
+    assert_eq!(ls(&env)[0]["state"], "serving");
+    // the session is Open now: the reader gets the new value with no request
+    let ((_, out, _), asked) = env.with_phone(Answer::Deny, || read(&env, &path).wait(20));
+    assert_eq!(out, new);
+    assert_ne!(out, value);
+    assert!(asked.is_empty(), "{asked:?}");
+    // Open, a person's program, a secret approved per session: sealed with no request, as
+    // `secret set --force` would
+    let newer = canary();
+    let ((code, _, _), asked) = env.with_phone(Answer::Deny, || {
+        let before = sealed(&env);
+        let r = read_with(&env, &path, &format!(r#"printf %s {newer} > "$F""#), false).wait(30);
+        assert!(until(20, || sealed(&env) != before), "{:?}", ls(&env));
+        r
+    });
+    assert_eq!(code, 0);
+    assert!(asked.is_empty(), "{asked:?}");
+    let (_, out, _) = read(&env, &path).wait(20);
+    assert_eq!(out, newer);
+}
+
+/// A plain file put in the pipe's place, by a rename over it or by a delete and a create: it is
+/// sealed once approved, removed, and the pipe is put back.
+#[test]
+fn a_file_put_in_the_pipes_place_is_sealed_and_the_pipe_put_back() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    lock(&env);
+    let tmp = env.h().join(".config/tool/token.tmp");
+    for (n, script) in [
+        // written beside it and renamed over it
+        format!(
+            r#"printf %s NEW > "{t}" && chmod 600 "{t}" && mv "{t}" "$F""#,
+            t = tmp.display()
+        ),
+        // removed, then created again
+        r#"rm -f "$F" && printf %s NEW > "$F""#.to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let new = canary();
+        let script = script.replace("NEW", &new);
+        let before = sealed(&env);
+        let ((code, _, err), asked) = env.with_phone(Answer::Once, || {
+            let r = read_with(&env, &path, &script, false).wait(30);
+            assert!(
+                until(30, || sealed(&env) != before && is_pipe(&path)),
+                "case {n}: {:?}",
+                ls(&env)
+            );
+            r
+        });
+        assert_eq!(code, 0, "case {n}: {err}");
+        assert_eq!(asked, vec!["Open"], "case {n}");
+        assert!(!tmp.exists());
+        let (_, out, _) = env.with_phone(Answer::Once, || read(&env, &path).wait(20)).0;
+        assert_eq!(out, new, "case {n}");
+    }
+}
+
+/// A secret with its own approval (every use): the new value is sealed with that secret's own key
+/// after one `own` request, and each read asks as before.
+#[test]
+fn an_every_use_secret_takes_its_new_value_with_its_own_key() {
+    let (env, path, value) = machine();
+    import(&env, &path, &["--reader", "fakereader", "--every-use"]);
+    let new = canary();
+    let ((code, _, _), asked) = env.with_phone(Answer::Session, || {
+        let r = read_with(&env, &path, &format!(r#"printf %s {new} > "$F""#), false).wait(30);
+        assert!(until(20, || sealed(&env).is_some()), "{:?}", ls(&env));
+        r
+    });
+    assert_eq!(code, 0);
+    assert_eq!(asked, vec!["Own"]);
+    let (_, out, _) = env.run(&["secret", "ls"]);
+    assert!(out.contains("file/config-tool-token  own approval"), "{out}");
+    let ((_, out, _), asked) = env.with_phone(Answer::Session, || read(&env, &path).wait(20));
+    assert_eq!(out, new);
+    assert_ne!(out, value);
+    assert_eq!(asked, vec!["Own"]);
+}
+
+/// Declined on the phone: the new value is dropped and the old one is served on.
+#[test]
+fn a_declined_new_value_keeps_the_old_one() {
+    let (env, path, value) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    lock(&env);
+    let ((code, _, _), asked) = env.with_phone(Answer::Deny, || {
+        let r = read_with(&env, &path, r#"printf %s junk > "$F""#, false).wait(30);
+        // the decline is in before the next request
+        std::thread::sleep(Duration::from_millis(500));
+        r
+    });
+    assert_eq!(code, 0);
+    assert_eq!(asked, vec!["Open"]);
+    assert!(sealed(&env).is_none());
+    assert!(is_pipe(&path));
+    let ((_, out, _), _) = env.with_phone(Answer::Session, || read(&env, &path).wait(20));
+    assert_eq!(out, value);
+}
+
+/// Nobody answers: the new value goes back in place of the pipe as a plain 0600 file, and the path
+/// is not served any more (the request's 5 minutes passed by the test clock).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn an_unanswered_new_value_is_written_back_and_not_served() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    lock(&env);
+    let new = canary();
+    let w = read_with(&env, &path, &format!(r#"printf %s {new} > "$F""#), false);
+    let mut seen = Vec::new();
+    let req = env
+        .block(env.phone.next(&mut seen, Duration::from_secs(20)))
+        .expect("a request on the phone");
+    let ahead = env.h().join("s/sealctl/test-clock-ahead-ms");
+    std::fs::write(&ahead, (6 * 60_000).to_string()).unwrap();
+    let plain = || {
+        std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::read_to_string(&path).unwrap_or_default() == new
+    };
+    let ok = until(30, plain);
+    std::fs::remove_file(&ahead).unwrap();
+    let _ = req;
+    assert!(ok, "the new value is a plain file again: {:?}", ls(&env));
+    assert_eq!(w.wait(20).0, 0);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     assert_eq!(ls(&env)[0]["state"], "replaced");
+    // it stays a plain file: nothing takes it in again until the user imports it
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(plain());
+}
+
+/// An agent's program writing the path: the request is an agent's use, and its card names the
+/// writer (which still holds the pipe as the daemon looks).
+#[test]
+fn an_agent_writer_is_named_on_the_card() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    let new = canary();
+    let w = read_with(
+        &env,
+        &path,
+        &format!(r#"exec 3> "$F"; sleep 1; printf %s {new} >&3; exec 3>&-"#),
+        true,
+    );
+    let mut seen = Vec::new();
+    let r = env
+        .block(env.phone.next(&mut seen, Duration::from_secs(20)))
+        .expect("a request on the phone");
+    let req = env.phone.open(&r).unwrap();
+    let ctx = req.ctx().expect("the request's context");
+    assert_eq!(ctx.agent.as_deref(), Some("Claude Code"), "{ctx:?}");
+    assert_eq!(ctx.command, "bash · writes ~/.config/tool/token", "{ctx:?}");
+    assert_eq!(ctx.names, vec!["file/config-tool-token".to_string()]);
+    env.block(env.phone.auto(&r, &Answer::Session)).unwrap();
+    assert_eq!(w.wait(30).0, 0);
+    assert!(until(20, || sealed(&env).is_some()), "{:?}", ls(&env));
+    assert_eq!(sealed(&env).unwrap().1, "bash");
+    let (_, out, _) = read(&env, &path).wait(20);
+    assert_eq!(out, new);
+}
+
+/// A reader that opens the path while a program writes it shares the pipe with that writer: the
+/// daemon gives it nothing (it reads what the writer writes), and seals nothing.
+#[test]
+fn a_reader_racing_a_writer_gets_nothing_of_the_secret() {
+    let (env, path, value) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    // both open at once: the writer in the background, held open a while
+    let ((code, out, _), asked) = env.with_phone(Answer::Session, || {
+        read_with(
+            &env,
+            &path,
+            r#"{ sleep 0.5; printf %s junk; sleep 1; } > "$F" & fakereader "$F"; wait"#,
+            false,
+        )
+        .wait(30)
+    });
+    assert_eq!(code, 0);
+    assert_eq!(out, "junk");
+    assert_ne!(out, value);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(refused(&env).1, "another program writes it at the same time");
+    assert!(sealed(&env).is_none());
+    // served on
+    let (_, out, _) = read(&env, &path).wait(20);
+    assert_eq!(out, value);
+}
+
+/// An empty file put in the pipe's place is not taken in: the path is no longer served, the file
+/// is left alone, and `file import` serves a new one again.
+#[test]
+fn an_empty_file_in_the_pipes_place_is_left_alone() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(until(20, || ls(&env)[0]["state"] == "replaced"), "{:?}", ls(&env));
     let (_, out, _) = env.run(&["status"]);
     assert!(
         out.contains("~/.config/tool/token: not served (replaced by a plain file)"),
         "{out}"
     );
+    assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        new,
+        "",
         "the file is left alone"
     );
-    // importing it again serves the new value in place of the old
+    // importing a new one serves it
+    let new = canary();
+    std::fs::write(&path, &new).unwrap();
     import(&env, &path, &["--reader", "fakereader"]);
     assert_eq!(ls(&env)[0]["state"], "serving");
     let (_, out, _) = read(&env, &path).wait(20);
     assert_eq!(out, new);
-    assert_ne!(out, value);
 }
 
 #[test]
