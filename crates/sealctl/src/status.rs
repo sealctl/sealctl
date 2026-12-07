@@ -152,7 +152,7 @@ pub fn status(json_out: bool) -> Result<i32> {
                     .find(|b| b.volume.as_deref() == Some(&v.name))
                     .and_then(|b| b.state().last_success)
                     .map(|s| session::rfc3339(s * 1000));
-                json!({"name": v.name, "kind": v.kind.as_str(), "mounted": v.is_open(), "mountpoint": v.mountpoint, "lastBackup": last})
+                json!({"name": v.name, "kind": v.kind.as_str(), "mounted": v.is_open(), "boot": v.boot, "mountpoint": v.mountpoint, "lastBackup": last})
             })
             .collect();
         let out = json!({
@@ -165,6 +165,8 @@ pub fn status(json_out: bool) -> Result<i32> {
             "locksAt": daemon.as_ref().and_then(|d| d["locksAt"].as_u64()).map(session::rfc3339),
             "hardStop": daemon.as_ref().and_then(|d| d["hardStop"].as_u64()).map(session::rfc3339),
             "lockReason": daemon.as_ref().and_then(|d| d["lockReason"].as_str().map(str::to_owned)),
+            "phoneHeard": daemon.as_ref().and_then(|d| d["phoneHeard"].as_u64()).map(session::rfc3339),
+            "statusProblem": daemon.as_ref().and_then(|d| d["statusProblem"].as_str().map(str::to_owned)),
             "machine": paired.as_ref().map(|p| json!({"name": p.file.name, "tag": p.file.tag, "paired": true, "relay": p.file.relay}))
                 .unwrap_or(json!({"paired": false})),
             "words": words,
@@ -204,6 +206,9 @@ pub fn status(json_out: bool) -> Result<i32> {
             .unwrap_or_else(|| "Locked".into()),
     };
     println!("{first}");
+    if let Some(p) = daemon.as_ref().and_then(|d| d["statusProblem"].as_str()) {
+        println!("problem: {p}. Run: sealctl doctor");
+    }
     println!(
         "{} #{}{}",
         p.file.name,
@@ -230,15 +235,16 @@ pub fn status(json_out: bool) -> Result<i32> {
                 )
             })
             .unwrap_or_default();
+        let boot = if v.boot { " (boot)" } else { "" };
         if v.is_open() {
             println!(
-                "{head}{} ({}) mounted at {}{last}",
+                "{head}{} ({}) mounted{boot} at {}{last}",
                 v.name,
                 v.kind.label(),
                 v.mountpoint.display()
             );
         } else {
-            println!("{head}{} ({}) closed{last}", v.name, v.kind.label());
+            println!("{head}{} ({}) closed{boot}{last}", v.name, v.kind.label());
         }
     }
     for b in backups.iter().filter(|b| b.volume.is_none()) {
@@ -397,6 +403,15 @@ pub fn rules(json_out: bool) -> Result<()> {
 }
 
 /// `sealctl doctor`.
+/// How to restart the daemon on this system.
+fn restart_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "launchctl kickstart -k gui/$(id -u)/com.sealctl.daemon"
+    } else {
+        "systemctl --user restart sealctl"
+    }
+}
+
 pub fn doctor(json_out: bool) -> Result<i32> {
     let mut checks: Vec<(String, Option<String>)> = Vec::new();
     let paired = machine::load();
@@ -426,6 +441,14 @@ pub fn doctor(json_out: bool) -> Result<i32> {
             d.is_none()
                 .then(|| "not running; it starts on the next command".into()),
         ));
+        if let Some(d) = d.as_ref().filter(|d| d["open"].as_bool() == Some(true)) {
+            checks.push((
+                "phone hears this machine".into(),
+                d["statusProblem"]
+                    .as_str()
+                    .map(|p| format!("{p}. If it lasts, restart the daemon: {}", restart_hint())),
+            ));
+        }
         if crate::service::allowed() {
             let installed = crate::service::is_installed(crate::service::DAEMON_LABEL);
             checks.push((

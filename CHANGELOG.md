@@ -6,6 +6,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+### Fixed
+
+- `sealctl run` passes the program's output on as it arrives: masking holds back only a tail that
+  could be the start of a value, where it held back as many bytes as the longest value (a key file:
+  kilobytes), so a service's log lines under systemd waited for later output or the exit.
+
+## 0.7.4 - 2026-12-06
+
+### Added
+
+- Boot volumes on Linux (SPEC 13.1): `sealctl volume create --kind luks … --boot` and
+  `sealctl volume boot enable|disable <name>`. A system unit, `sealctl-volume@<name>.service`,
+  asks your phone for that volume's key at every boot, with nobody logged in, mounts it, and
+  orders before `sealctl-volumes.target`, which services can wait for. A boot volume stays
+  mounted across locks, the idle allowance and the hard stop until `sealctl volume close`.
+  `--owner user:group` and `--mode` set the mountpoint root for a service account.
+  `boot enable` installs the unit and a sudoers file for exactly the `cryptsetup` and `mount`
+  commands it runs, with `sudo` on a terminal, or prints the commands to run as root.
+- "Allow for this session" on a card for a key that asks on every use (with the app release
+  that offers it): the daemon keeps that key until the lock, for the same agent, so signing
+  commits or using that secret again asks nothing more in the session. "Allow once" still asks
+  every time.
+
+### Changed
+
+- The agent skill (`sealctl ai install`) now covers every feature an agent can use or suggest:
+  the session, secrets, `scan`, SSH keys and signing, git and AWS credentials, volumes, boot
+  volumes, backups, seal, unseal and recover. It says which commands the agent runs and which it
+  hands to the user, with the exit codes to expect.
+
+### Fixed
+
+- Statuses no longer stop reaching the phone after a burst of uses with long command lines: a
+  status carries only the uses that fit its sealed size (the rest go with the next one), where
+  0.7.3 sent fifty whatever their size, so every status failed as too large, and the phone showed
+  the machine Locked while it was Open, until the daemon restarted.
+- Failing statuses are visible: the daemon log warns when they start (and hourly while they go
+  on), and while Open after 20 minutes `sealctl status` and `sealctl doctor` say the phone has not
+  heard from this machine, with the error; `status --json` has `statusProblem` and `phoneHeard`.
+- The status and message counters in `machine.json` never go back: a command saving an older
+  copy of the file (a words change, a move to a new phone key) no longer sets the daemon's
+  count back.
+
 ## 0.7.3 - 2026-11-30
 
 ### Added

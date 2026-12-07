@@ -48,7 +48,7 @@ pub fn lock(force: bool, no_backup: bool) -> Result<i32> {
     } else {
         // no daemon: close what is open anyway (or may be: a state that cannot be read)
         for v in Volume::list()? {
-            if !v.manual && !matches!(v.check_open(), Ok(false)) {
+            if v.auto() && !matches!(v.check_open(), Ok(false)) {
                 match volume::close(&v, force) {
                     Ok(()) => println!("Volume {} closed.", v.name),
                     Err(e) => {
@@ -215,13 +215,41 @@ pub fn secret_store(use_dir: Option<PathBuf>, json_out: bool) -> Result<()> {
 
 // ---------- volumes ----------
 
-/// `sealctl volume create`.
-pub fn volume_create(opts: volume::CreateOpts) -> Result<()> {
+/// `sealctl volume create`; with `boot`, then `volume boot enable` (SPEC 13.1).
+pub fn volume_create(opts: volume::CreateOpts, boot: bool) -> Result<()> {
+    if boot {
+        term::refuse_agent("sealctl volume create --boot")?;
+        if opts.kind != Kind::Luks || !cfg!(target_os = "linux") {
+            return Err(fail(
+                exit::USAGE,
+                "Boot volumes need Linux with systemd and a LUKS volume.",
+            ));
+        }
+    }
+    if let Some(o) = &opts.owner {
+        volume::boot::check_owner(o)?;
+    }
+    if let Some(m) = &opts.mode {
+        volume::boot::check_mode(m)?;
+    }
     let name = opts.name.clone();
     let vol = volume::create(opts, &mut |item| client::new_key(item, ("volume", &name)))?;
     eprintln!("Volume {} ({}) created and mounted.", vol.name, vol.kind.label());
     println!("{}", vol.mountpoint.display());
+    if boot {
+        volume::boot::enable(&vol.name, None, None)?;
+    }
     Ok(())
+}
+
+/// What `volume ls` and `status` say of a volume's state.
+fn volume_state(v: &Volume) -> &'static str {
+    match (v.is_open(), v.boot) {
+        (true, true) => "mounted (boot)",
+        (false, true) => "closed (boot)",
+        (true, false) => "Open",
+        (false, false) => "closed",
+    }
 }
 
 /// `sealctl volume ls`.
@@ -230,17 +258,17 @@ pub fn volume_ls(json_out: bool) -> Result<()> {
     if json_out {
         let v: Vec<_> = vols
             .iter()
-            .map(|v| json!({"name": v.name, "kind": v.kind.as_str(), "open": v.is_open(), "mountpoint": v.mountpoint, "words": v.words, "manual": v.manual}))
+            .map(|v| json!({"name": v.name, "kind": v.kind.as_str(), "open": v.is_open(), "mountpoint": v.mountpoint, "words": v.words, "manual": v.manual, "boot": v.boot}))
             .collect();
         println!("{}", json!({"volumes": v}));
         return Ok(());
     }
     for v in vols {
         println!(
-            "{:<16} {:<14} {:<7} {}  seed {}",
+            "{:<16} {:<14} {:<14} {}  seed {}",
             v.name,
             v.kind.label(),
-            if v.is_open() { "Open" } else { "closed" },
+            volume_state(&v),
             v.mountpoint.display(),
             v.words
         );
@@ -298,6 +326,9 @@ pub fn volume_import(
                 None => volume::default_mountpoint(k, name)?,
             },
             manual: false,
+            boot: false,
+            owner: None,
+            mode: None,
         };
         vol.save()?;
         eprintln!(

@@ -328,7 +328,6 @@ fn percent(data: &[u8]) -> Vec<u8> {
 /// false hits).
 pub struct Masker {
     secrets: Vec<Vec<u8>>,
-    keep: usize,
     buf: Vec<u8>,
     /// bytes at the start of `buf` already written out
     emitted: usize,
@@ -352,10 +351,8 @@ impl Masker {
         }
         secrets.sort();
         secrets.dedup();
-        let keep = secrets.iter().map(Vec::len).max().unwrap_or(1).saturating_sub(1);
         Masker {
             secrets,
-            keep,
             buf: Vec::new(),
             emitted: 0,
             in_mask: false,
@@ -373,8 +370,11 @@ impl Masker {
             }
         }
         // Everything before `limit` is final: a match covering it would have to start before
-        // `limit` and, being at most keep+1 long, already be complete in `buf`.
-        let mut limit = if last { len } else { len.saturating_sub(self.keep) };
+        // `limit`, and a match still being received is a tail of `buf` that begins some value
+        // form, which `pending_tail` keeps back. Only such a tail waits, so ordinary output (a
+        // service's log line) goes out at once instead of waiting for `keep` more bytes.
+        let pending = if last { 0 } else { self.pending_tail() };
+        let mut limit = len - pending;
         limit = limit.max(self.emitted);
         while limit > 0 && limit < len && covered[limit - 1] && covered[limit] {
             limit += 1; // don't split a masked run
@@ -392,11 +392,28 @@ impl Masker {
             }
         }
         self.emitted = limit;
-        // keep what a match still being received could start in
-        let keep_from = self.emitted.min(len.saturating_sub(self.keep));
+        // keep only what a match still being received could start in
+        let keep_from = self.emitted.min(len - pending);
         self.buf.drain(..keep_from);
         self.emitted -= keep_from;
         out
+    }
+
+    /// The length of the longest tail of `buf` that is the start of a value form but not all of
+    /// it: what a match still being received could begin with.
+    fn pending_tail(&self) -> usize {
+        let len = self.buf.len();
+        let mut best = 0;
+        for s in &self.secrets {
+            let most = (s.len() - 1).min(len);
+            for k in (best + 1..=most).rev() {
+                if self.buf[len - k] == s[0] && self.buf[len - k..] == s[..k] {
+                    best = k;
+                    break;
+                }
+            }
+        }
+        best
     }
 
     /// Feed bytes; returns what can be safely emitted now.
@@ -488,6 +505,20 @@ mod tests {
         let m = mask_command(&format!("echo '-----BEGIN RSA PRIVATE KEY-----\n{body}"));
         assert_eq!(m, "echo '****");
         assert!(!mask_command(&format!("x -----BEGIN PRIVATE KEY----- {body}")).contains(body));
+    }
+
+    #[test]
+    fn output_that_cannot_begin_a_value_goes_out_at_once() {
+        // a long value (a key file) used to hold back that many bytes of every log line
+        let long = vec![b'k'; 4000];
+        let mut m = Masker::new(vec![long, b"s3cr3t-VALUE-123".to_vec()]);
+        assert_eq!(m.push(b"service started\n"), b"service started\n");
+        assert_eq!(m.push(b"tick 1\n"), b"tick 1\n");
+        // a tail that could begin a value waits for the next bytes, and only that tail
+        assert_eq!(m.push(b"login as s3cr"), b"login as ");
+        assert_eq!(m.push(b"3t-VALUE-123 ok\n"), b"**** ok\n");
+        assert_eq!(m.push(b"user s3cX\n"), b"user s3cX\n");
+        assert_eq!(m.finish(), b"");
     }
 
     #[test]

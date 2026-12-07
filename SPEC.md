@@ -25,7 +25,7 @@ Output uses these words and no others for the same things: **Locked**, **Open**,
 ## 2. Workspace layout
 
 ```text
-Cargo.toml                    workspace, version 0.7.3, edition 2021, rust-version 1.89
+Cargo.toml                    workspace, version 0.7.4, edition 2021, rust-version 1.89
 rust-toolchain.toml           pinned stable toolchain (reproducible builds)
 crates/
   sealctl-core/               protocol and crypto; no I/O except the clock and the RNG; feature `uniffi`
@@ -123,7 +123,7 @@ Proc-macro annotations only (no UDL), so the app can build `sealctl-core` togeth
 | `seal_machine_message(keys, machine_key, machine_box_key, message)` | Sealed message | `MachineMessage { version, time, seq, kind }`, `kind` one of `Lock`, `Answers`, `Ack`, `Notice` |
 | `open_machine_status(keys, machine_key, sealed)` | `MachineStatus` | |
 | `backup_item_encode(words, fingerprint, created)`, `backup_item_decode(bytes)` | 45 bytes; fields | |
-| `core_version()`, `protocol_version()` | `"0.7.3"`, `"1"` | |
+| `core_version()`, `protocol_version()` | `"0.7.4"`, `"1"` | |
 
 The CLI uses the same functions from Rust (machine side: `seal_request`, which also returns the number match when the body has `match`; `open_reply`; `plan_text` and `verify_plan_signature`; `seal_status`, `open_message`, `.id` and `.sealed` handling), which are not exported to the apps.
 
@@ -362,7 +362,7 @@ One daemon per user holds the session: the keys, the timers, the relay connectio
 - **Lock on idle:** when `now − last work moment ≥ idle allowance`. Time asleep counts as idle (wall clock). Screen lock and sleep do not lock by themselves.
 - **Hard stop:** 02:00 local time or 24 hours after the first `open` granted today, whichever is first: a session first opened at 07:15 runs until 02:00 that night, one opened at 03:00 until 02:00 the next night (about 23 hours). An organisation policy's `maxh` (section 29) can only bring it sooner. It locks and resets the credit (minutes worked) to 0. 02:00 is the first one after the first open in the zone the machine is in now: on a night when the clocks go back and 02:00 comes twice, the second one counts for a session opened between them; on a night when 02:00 is skipped, the stop is the moment the clock jumps past it.
 - **Credit** survives locks and daemon restarts until the hard stop; it is kept in `session.json` with the first-approval time. `session.json` also keeps the session state the phone last heard, so a daemon started after one whose last status failed tells the phone the session is Locked (SPEC 6.5 step 5).
-- **Own-approval keys** are wiped when the command that asked exits (the daemon watches the client connection).
+- **Own-approval keys** are wiped when the command that asked exits (the daemon watches the client connection), unless the phone answered the `own` request with `grant: session` ("Allow for this session", 0.7.4): the daemon then keeps that object's key until the lock (6.5 step 1), for later uses by the same agent, or by no agent when none asked (the agent of a request: the one named in it, or for an SSH signature the agent its program runs under, 5.2). Another agent, or a person's command when an agent was allowed, is asked again. A session opened `once` keeps nothing.
 - The daemon samples every 15 seconds. At each sample it checks the idle allowance and the hard stop against the last work moment before it counts the sample's input as work, so the key press that wakes a machine from sleep does not turn the time asleep into work. Every request for a key (values, keys, store, `open`, the SSH agent) makes the same check first, so a request right after a wake does not get a key from a session whose time ran out while asleep.
 - **Clock changes:** when the wall clock is more than a minute behind the last work moment (set back), the session locks and the credit resets, since neither the idle time nor the hard stop can be trusted. A saved first open in the future (the clock was ahead) does not carry its credit into the next `open`. A clock set forward only brings the lock sooner.
 - **Active and idle:** the session is active while the last work moment is less than 2 minutes old (`ACTIVE_MS`, eight samples), idle after that. `sealctl status` and the phone say "active" instead of counting down an allowance that each sample with input fills up again, and once idle they count down to the lock deadline in whole minutes. Each status carries `idle` (seconds since the last work moment) and `allow` (the idle allowance) beside `left`. At each sample while Open (not Waiting) the daemon sends a status when the last one said active and the session has gone idle since (2 minutes after the last work), when the last one said idle and the session is active again (at the first sample with input, or the sample after a key use), and when the last one said active and its last work moment is 2 minutes old while the session is still active, so the phone, which shows "active" for up to a minute longer, hears it again in time. Each of the three goes out at most once every 2 minutes (`ACTIVITY_STATUS_EVERY_MS`), sent or failed; going idle needs 2 minutes without work after a status that said active, so the first two are never held back. Continuous work costs no more statuses than the deadline rule below already sends (the third reason coincides with it except when the hard stop is the deadline).
@@ -374,7 +374,7 @@ On any lock the daemon, in this order:
 
 1. wipes the store key, decrypted SSH keys, own-approval keys, the per-agent session allowances and the values secret files keep for a second read (28.2);
 2. runs on-lock backups with the backup keys it still holds (skipped with `--no-backup`, after a lock message `words`, and on unpairing), at most 15 minutes in total: restic still running at the limit, or when the daemon exits, is stopped, since it holds the backup key and the storage credentials (SIGINT, so it removes its repository lock, then SIGKILL after 10 seconds);
-3. unmounts volumes; a volume one of the user's processes holds is reported busy at once, with that process (`lsof -F pcn <mountpoint>` on macOS, `fuser -vm` on Linux); an unmount refused while no such process can be named is tried again for up to 10 seconds (macOS services such as Spotlight or fseventsd can hold a volume for some seconds after a mount, a write or a backup reading it, and let go by themselves), so a lock right after a backup still closes the volume, and a volume refused for longer is reported busy; so is a volume whose state cannot be read (`Volume <name> could not be checked: …`, e.g. `hdiutil info` failing), never passed over as closed (a sparse bundle counts as closed only when three reads of `hdiutil info`, 100 ms apart, all leave it out: while other images attach or detach, one read can leave out an attached image); both are retried every 60 seconds until it closes or a session opens, with a status each time the busy list changes; `sealctl lock --force` force-unmounts;
+3. unmounts volumes (never a boot volume, 13.1); a volume one of the user's processes holds is reported busy at once, with that process (`lsof -F pcn <mountpoint>` on macOS, `fuser -vm` on Linux); an unmount refused while no such process can be named is tried again for up to 10 seconds (macOS services such as Spotlight or fseventsd can hold a volume for some seconds after a mount, a write or a backup reading it, and let go by themselves), so a lock right after a backup still closes the volume, and a volume refused for longer is reported busy; so is a volume whose state cannot be read (`Volume <name> could not be checked: …`, e.g. `hdiutil info` failing), never passed over as closed (a sparse bundle counts as closed only when three reads of `hdiutil info`, 100 ms apart, all leave it out: while other images attach or detach, one read can leave out an attached image); both are retried every 60 seconds until it closes or a session opens, with a status each time the busy list changes; `sealctl lock --force` force-unmounts;
 4. wipes the backup and volume keys;
 5. sends a status (`locked`, with any busy volumes) and closes the machine socket. When that status (or one after a busy volume closed) fails, the daemon sends it again every minute until the phone has heard the session is Locked with the volumes still busy. Every status while Locked carries the busy volumes.
 
@@ -388,6 +388,8 @@ While Open, the daemon keeps the phone informed and listens for locks (protocol.
 - Until then it keeps one `report` request waiting (ttl 300, renewed at most once per 60 seconds) and applies `ack` and `msgs` from the reply.
 - The phone takes the session as Open by the machine's last status, so the status goes out when the session opens, before the command that asked (or one that joined its `open`) goes on to its next request, and before volumes are mounted. When a status went out while the phone was asked (`waiting`), a status saying Open follows as soon as the answer arrives, before the next request; if that fails, the next 15-second sample sends it. A request waiting for the phone (up to 5 minutes) holds up neither statuses nor messages: a `lock` from the phone applies at once.
 - While Open, a status goes out when the session state changes, when there are unsent log entries (at most every 60 seconds), when the lock deadline moved (6.4: 2 minutes later or 1 minute earlier, at most every 2 minutes), when the session went idle or is active again, or stays active past the last status (6.4, each at most every 2 minutes), and at least every 15 minutes. A failed status is tried again after a minute (section 7); while one is due again that way (or log entries wait), the deadline and activity rules send nothing of their own, since that status carries the new deadline and the idle time, so a relay that is down never gets more than one status a minute.
+- A status (or report) carries the oldest unacknowledged uses that fit: at most 50, and only as many as keep the sealed status within its size (8,192 characters; a report within its body of 2,960 bytes); the rest go with the next one. A use whose command is too long by itself is sent with its command cut (`…`), and one that still does not fit is left out of the phone's log, with a warning in the daemon log. (0.7.3 sent 50 whatever their size: fifty uses with long command lines made every status too large, so none reached the phone until a restart.)
+- The daemon log says at warning level when statuses start failing (with the error), again at most once an hour while they go on, and when one reaches the phone again. While Open and failing for more than 20 minutes, `sealctl status` prints `problem: your phone has not heard from this machine for <time> (statuses failing: <error>). Run: sealctl doctor` under its first line, `status --json` has `statusProblem` and `phoneHeard` (when a status last reached the phone), and `sealctl doctor` reports it with the command that restarts the daemon.
 - Usage log entries wait in `usage.jsonl` until a status that carries them is acknowledged. The log holds names, agents, repositories and masked commands, never values.
 - A `lock` message locks at once (reason shown by `sealctl status`: "Locked from your phone" or "Locked: your phone left the place"), unless it was made more than 60 seconds before the session's `open` was sent (a lock held from an earlier session; the minute allows for the phone's clock being behind). Its `seq` does not matter: each install of the app numbers its messages by its own clock, so a lock from one install can come with a lower `seq` than another install's last message; it still applies, and the highest `seq` seen stays. Every other message applies only when its `seq` is above the highest seen. An `answers` message replaces `answers.json` (used by `sealctl rules`).
 - A `notice` message (protocol.md, Message body) or a relay `delayed` note on the machine socket announces a level 3 action. The daemon keeps it in memory until a `cancelled` or `done` notice or note for it, or 15 minutes after its `at` (when the relay deletes a machine's record; one for an action on the phone stays an hour, but `sealctl cancel` stops only what still waits; for one without `at`, the longest delay, 2 hours, counts from its arrival, and the notification says `It takes effect within 2 hours`), shows it in `sealctl status`, and shows a desktop notification (5.2, title `sealctl`) whether or not an agent is running:
@@ -461,7 +463,7 @@ Exit 5 when the code expires unpaired. The machine gate (`402` on the phone's si
 | Locked; an agent runs `sealctl run` | `open` with `uses` for that agent, repository and names | Same; one tap covers both |
 | Open; a person uses any secret | None | Nothing |
 | Open; an agent uses a secret it has not used in this repository in this session | `agent` | `Waiting for your phone` unless the phone remembers the answer |
-| Open; a secret set with `--own-approval` | `own`, every time | `Waiting for your phone` |
+| Open; a secret set with `--own-approval` | `own`, every time ("Allow once"), or once per session for that agent ("Allow for this session", 6.4) | `Waiting for your phone` |
 | Open; a new volume, backup or own-approval secret is created, or a manual volume is opened | `keys` | Usually nothing (automatic while the phone is unlocked) |
 | Any; the phone key changed | `rewrap`, `lvl` 2 | Level 2: biometrics on the phone, and `near`, since the daemon has no terminal for a number (16.1) |
 | Any; an object sealed with a retired seed is used | `old_words` | The retired-seed message (5.5), exit 10; the phone asks for that seed's 24 words |
@@ -489,7 +491,7 @@ Global flags: `-v` (more logging to stderr, never values), `--relay <origin>`, `
 | `sealctl lock [--force] [--no-backup]` | Section 6.5 | `Locked.` plus one line per volume | 0; 11 if a volume stays mounted |
 | `sealctl pair`, `sealctl unpair [--yes]` | Section 8 | | |
 | `sealctl cancel [<id>] [--yes]` | Cancels a delayed level 3 action (18.9) approved on the phone: Leave sealctl, showing the words, deleting the relay data, or an `unseal --all` on any machine. Lists pending ones from the relay; with one, asks `Cancel leaving sealctl on dev@mbp.example.com, due at 11:00? [y/N]`; `--yes` without a terminal. Refused inside an AI agent | `Cancelled.` | 0; 8; 9 nothing pending; 3, 6, 7 |
-| `sealctl doctor [--json]` | Checks: paired, relay `GET /v1/health`, clock offset, daemon running and same version, service installed, file permissions (section 3), `restic`/`diskutil`/`hdiutil`/`cryptsetup` present, hooks installed, store readable | One line per check: `ok`, `problem: …` | 0, or 1 if any problem |
+| `sealctl doctor [--json]` | Checks: paired, relay `GET /v1/health`, clock offset, daemon running and same version, the phone hearing this machine's statuses (while Open, 6.6), service installed, file permissions (section 3), `restic`/`diskutil`/`hdiutil`/`cryptsetup` present, hooks installed, store readable | One line per check: `ok`, `problem: …` | 0, or 1 if any problem |
 
 `sealctl status` on a terminal:
 
@@ -586,7 +588,7 @@ sealctl run [-e NAME=secret]... [--no-project] -- <command> [args...]
 - Inside an AI agent nothing is asked and nothing is recorded: an agent never trusts a file, and its uses go to the phone as `agent` requests (section 9), which show the agent, repository and names.
 - stderr then lists what the program gets: `sealctl: OPENAI_API_KEY ← shop/openai-api-key` (names only).
 - Values come from the daemon (`values`, plus `own` for own-approval secrets), then the program starts with them in its environment only.
-- Masking: inside an agent or when stdout or stderr is not a terminal, the program's output passes through the masker (raw, base64, base64url, URL-encoded and hex in lower or upper case) and values print as `****`. Otherwise `exec` replaces sealctl.
+- Masking: inside an agent or when stdout or stderr is not a terminal, the program's output passes through the masker (raw, base64, base64url, URL-encoded and hex in lower or upper case) and values print as `****`. Output passes on as it arrives: only a tail that could be the start of a value waits for the next bytes, so a long-running program (a service under systemd) logs in real time. A program that buffers its own output when it is not on a terminal (Python, many C programs) still needs its own setting for that (`PYTHONUNBUFFERED=1`, `stdbuf -oL`). Otherwise `exec` replaces sealctl.
 - Never prints the ask, a price, or any text meant for an agent to pass on.
 - One use log entry per run (names, agent, repository, masked command).
 
@@ -643,6 +645,7 @@ The helpers print values by design, to the program that called them. Inside an a
 | `sealctl volume open <name>`, `sealctl volume close <name> [--force]` | Mount or unmount one volume |
 | `sealctl volume import <name> <image path or APFS volume (name, UUID or disk)> [--kind] [--mountpoint]` | Alias of `sealctl seal volume` (section 18.2): registers a volume already sealed with these words, or takes over one of the user's own |
 | `sealctl volume rm <name> [--delete-data]` | Forgets it; `--delete-data` destroys it after typing the name |
+| `sealctl volume create … --boot [--owner user:group] [--mode 0750]`, `sealctl volume boot enable\|disable <name>` | Linux: unlocked at boot after a phone approval, kept mounted across locks (13.1) |
 | `sealctl backup init <name> --from <volume or folder> --repo <base URL> [-e VAR=value]...` | Section 14 |
 | `sealctl backup run [<name>...] [--all] [--if-open] [--quiet]` | Back up now; `--if-open` skips silently when Locked (for the schedule) |
 | `sealctl backup snapshots <name> [--json]`, `restore <name> --target <dir> [--snapshot latest] [--include P]...`, `check <name> [--read-data <pct>]` | restic with the backup key |
@@ -666,11 +669,11 @@ The helpers print values by design, to the program that called them. Inside an a
 
 The `ai` module installs a skill, hooks and deny rules per agent (docs/ai-agents.md).
 
-- **Skill** (`sealctl-secrets`, `SKILL.md`): when a command prints `Waiting for your phone`, tell the user to approve on their phone and wait; do not retry or loop; a declined request (exit 4) means stop and ask the user. Values are never needed: use `sealctl run`. Signed git commits and tags, `git push` over SSH and `ssh` ask the phone without printing anything (git hides the signer's output): sealctl does not change when the agent commits: the request on the phone is the approval, so the agent commits whenever it normally would, without asking the user first or waiting for a word from them, and says in one line that the phone may ask (approve in the app, not on the computer); `agent refused operation` means declined or unanswered, so it says so once, goes on, and tries again at its next natural commit point or when the user says so, never in a loop, and never switches to unsigned commits unless asked. The skill never mentions price or `sealctl buy`.
+- **Skill** (`sealctl-secrets`, `SKILL.md`): when a command prints `Waiting for your phone`, tell the user to approve on their phone and wait; do not retry or loop; a declined request (exit 4) means stop and ask the user. Values are never needed: use `sealctl run`. Signed git commits and tags, `git push` over SSH and `ssh` ask the phone without printing anything (git hides the signer's output): sealctl does not change when the agent commits: the request on the phone is the approval, so the agent commits whenever it normally would, without asking the user first or waiting for a word from them, and says in one line that the phone may ask (approve in the app, not on the computer); `agent refused operation` means declined or unanswered, so it says so once, goes on, and tries again at its next natural commit point or when the user says so, never in a loop, and never switches to unsigned commits unless asked. It also maps every feature an agent can use or suggest (session states and "Allow for this session", secrets and `.sealctl.toml`, `scan`, SSH keys and signing, git and AWS credentials, volumes, boot volumes, backups, store folders, seal, unseal, recover, migrate) to its command and to who runs it: the agent, or the user in their own terminal for every command refused inside an agent (exit 8), with the exact command filled in. The skill never mentions price or `sealctl buy`.
 - **Claude Code hooks** in `~/.claude/settings.json` (events `UserPromptSubmit`, `PreToolUse` for `Bash|Write|Edit|MultiEdit|Read|Grep|NotebookEdit`, `SessionStart`), command `<stable sealctl path> hook claude`, timeout 15 s.
 - **Denials** (all agents with hooks, and Claude Code `permissions.deny`):
   - reading anything under the store folder, `*.sealed`, `machine.json`, `~/.local/state/sealctl/`;
-  - `sealctl secret get`, `sealctl recover`, `sealctl aws credentials`, `sealctl git credential`, the `seal` aliases (`sealctl secret import-env`, `sealctl volume import`, `sealctl ssh import`), `sealctl buy`, `sealctl unpair`, `sealctl seal`, `sealctl unseal`, `sealctl project trust`, `sealctl file stop`, `sealctl file renew`, `sealctl file serve`, and `sealctl file import` with `--any-reader` (28.2);
+  - `sealctl secret get`, `sealctl recover`, `sealctl aws credentials`, `sealctl git credential`, the `seal` aliases (`sealctl secret import-env`, `sealctl volume import`, `sealctl ssh import`), `sealctl buy`, `sealctl unpair`, `sealctl seal`, `sealctl unseal`, `sealctl project trust`, `sealctl volume boot` (enable, disable) and `sealctl volume boot-open`, `sealctl file stop`, `sealctl file renew`, `sealctl file serve`, and `sealctl file import` with `--any-reader` (28.2);
   - `git credential fill` and `git credential-<helper> get`, which print a stored token;
   - setting or removing the agent variables (`SEALCTL_AGENT=0 …`, `unset CLAUDECODE`, `env -u …`);
   - where git signs through sealctl (the `sealctl git setup` shim exists; elsewhere nothing here is denied, since the user may not sign at all), turning commit or tag signing off or pointing it away from sealctl, with the reason `turning off or redirecting git signing would skip the phone; only the user changes it. Commit as usual: the phone request is the approval.`: `git -c` or `--config-env` before the subcommand setting `commit.gpgsign` or `tag.gpgsign` to anything but true (`false`, `no`, `off`, `0`, empty; keys in any case), `gpg.format` to anything but `ssh`, or `gpg.ssh.program` or `user.signingkey` at all; `--no-gpg-sign` on any subcommand and `git tag --no-sign` (also abbreviated, as git accepts); `git config` in any scope or `--file` setting those keys the same way, `--unset`/`--unset-all` or `git config unset` of them, removing or renaming the sections `commit`, `tag`, `gpg`, `gpg.ssh` or `user`, and `--edit`; an alias whose value turns signing off; `GIT_CONFIG_KEY_<n>` naming one of those keys (read with its `GIT_CONFIG_VALUE_<n>` when set alongside) or `GIT_CONFIG_PARAMETERS` naming one, as assignments, `env`, `export` or `setenv`; and `sealctl git setup --undo`. Reading config (`git config --get`, `-l`, `get`, `list`, a key alone), `git commit -S`, `git tag -s`, `git log --show-signature`, other `-c` settings and setting the keys to sealctl's values are allowed. Matched like the sealctl subcommands below, through wrappers, `sh -c`, `eval` and `$(…)`;
@@ -702,9 +705,72 @@ The `ai` module installs a skill, hooks and deny rules per agent (docs/ai-agents
 
 - Passphrase: `hex(volume key)`, through stdin only (protocol.md, Keys as text).
 - Every volume also gets `<mount>/.sealctl/volume.id`.
-- Volumes without `--manual` mount when the session opens and unmount when it locks.
+- Volumes without `--manual` mount when the session opens and unmount when it locks. Boot volumes (13.1) do neither.
 - A busy volume names the process: `Volume safe is busy: node (pid 4211) has files open.`
 - `sealctl volume close`, `lock` and the other commands that close a volume treat a refused unmount the same way (section 6.5, step 3): reported at once when a process of the user's holds the volume, tried again for up to 10 seconds when none can be named.
+
+### 13.1 Boot volumes (Linux)
+
+For a headless server: a LUKS volume that is unlocked at every boot after one tap on the phone, with nobody logged in, and stays mounted until it is closed on purpose, so a service can keep its data on it.
+
+| Command | Does |
+| --- | --- |
+| `sealctl volume create <name> --kind luks --path P --mountpoint M --boot [--owner user:group] [--mode 0750]` | Creates and mounts the volume as usual, then `boot enable` |
+| `sealctl volume boot enable <name> [--owner user:group] [--mode 0750]` | Marks the volume `boot` in its definition and installs its system unit and sudoers file (below). Refused inside an AI agent |
+| `sealctl volume boot disable <name>` | Clears `boot` and removes the unit and the sudoers file; the volume stays mounted until `volume close`. Refused inside an AI agent |
+| `sealctl volume boot-open <name>` (hidden) | What the unit runs at boot (below) |
+
+- **Linux with systemd only**, LUKS volumes only: elsewhere `boot enable` exits 2 (`Boot volumes need Linux with systemd and a LUKS volume.`). The image path and mountpoint must be plain paths (letters, digits, `.`, `_`, `-`, `/`), since they go into the sudoers file.
+- **Installing needs root.** `boot enable` writes three files into `~/.config/sealctl/boot/` and, on a terminal, installs them with `sudo` (which asks for the password); without a terminal it prints the same commands for the user to run as root. The commands:
+  - `sudo install -m 0644 <staged> /etc/systemd/system/sealctl-volume@<name>.service` and `/etc/systemd/system/sealctl-volumes.target`;
+  - `sudo visudo -cf <staged sudoers>`, then `sudo install -m 0440 <staged> /etc/sudoers.d/sealctl-volume-<name>`;
+  - `sudo install -d -o <user> -g <group> <mountpoint>` (a mountpoint under `/srv` is root's);
+  - `sudo systemctl daemon-reload`, `sudo systemctl enable sealctl-volume@<name>.service sealctl-volumes.target`.
+  A unit `sealctl-volume@<name>.service` that runs as another user is refused (`… belongs to <user>`).
+- **The unit** (a full unit per volume, so `User=` can differ between volumes):
+
+  ```ini
+  [Unit]
+  Description=sealctl volume <name>, unlocked after an approval on the phone
+  Wants=network-online.target
+  After=network-online.target
+  Before=sealctl-volumes.target
+
+  [Service]
+  Type=oneshot
+  RemainAfterExit=yes
+  User=<user>
+  Group=<group>
+  Environment=HOME=<home>
+  ExecStart=<sealctl> volume boot-open <name>
+  ExecStop=<sealctl> volume close <name>
+  TimeoutStartSec=infinity
+  TimeoutStopSec=90
+
+  [Install]
+  WantedBy=multi-user.target sealctl-volumes.target
+  ```
+
+  `sealctl-volumes.target` (`After=network-online.target`, `WantedBy=multi-user.target`) is what other units order after: `After=sealctl-volumes.target` waits for every boot volume, `Requires=` plus `After=sealctl-volume@<name>.service` for one, and stops that service when the volume is closed. Nothing else waits: the rest of the boot goes on while the phone is asked. No user session and no lingering user manager are needed.
+- **`boot-open`** runs without the daemon (no user session at boot): it asks the phone itself with a `keys` request for that volume's key only (protocol.md: `keys` from a Locked machine is One tap), `ctx.subject` `{"k": "volume", "n": <name>}`, `ctx.cmd` `sealctl volume boot-open <name> (at boot)`, and `ctx.user` naming the machine. The key is used for this mount and wiped when the command ends; no session opens. Then `sudo -n cryptsetup open`, `sudo -n mount`, and, when set, `sudo -n chown <owner>` and `sudo -n chmod <mode>` on the mountpoint root, and exit 0.
+  - Declined on the phone: exit 4, the unit fails (`systemctl status` shows `Declined on your phone.`); `sudo systemctl restart sealctl-volume@<name>` or `sealctl volume open <name>` asks again.
+  - No answer, the relay not reachable yet (network still coming up), or a busy relay: it asks again after 30 seconds, doubling to at most 10 minutes between requests, until an answer.
+  - A wrong key or a definition that does not match the volume: exit 10, no retry.
+  - `sudo` asking for a password: exit 8, `sudo needs a password for <command>; install the sudoers file: sealctl volume boot enable <name>`.
+  - Already mounted: exit 0 at once.
+- **The sudoers file** allows exactly the commands `boot-open` and the unit's stop run, with their arguments, as root, without a password, for that user (Debian paths shown; `boot enable` writes the paths it finds):
+
+  ```
+  <user> ALL=(root) NOPASSWD: /usr/sbin/cryptsetup open --type luks2 --key-file=- <path> sealctl-<name>, \
+      /usr/sbin/cryptsetup close sealctl-<name>, /usr/bin/mount /dev/mapper/sealctl-<name> <mountpoint>, \
+      /usr/bin/umount <mountpoint>, /usr/bin/chown <owner> <mountpoint>, /usr/bin/chmod <mode> <mountpoint>
+  ```
+
+  The `chown` and `chmod` entries are there only with `--owner` and `--mode`.
+- **Kept mounted.** A boot volume is never mounted by a session `open` and never closed by a lock, the idle allowance, the hard stop or `sealctl lock --force` (step 3 of 6.5 passes over it and never reports it busy); `sealctl volume close`, `volume rm` (after a close) and the unit's stop at shutdown close it. `sealctl volume ls` and `sealctl status` show it as `mounted (boot)` or `closed (boot)`.
+- **Owner and mode.** `--owner user:group` and `--mode` (octal, e.g. `0750`) are applied to the mountpoint root after each mount, so a service account can use the data while the volume and its key belong to the login user. They are kept in the volume's definition (`owner`, `mode`).
+- **Threat model.** While mounted the volume key lives in the kernel (dm-crypt), as for any mounted LUKS volume, and the files are plain to root and to the owner; a boot volume stays that way across locks by design. The control is the approval on the phone at each boot: a stolen disk or a machine booted elsewhere gets nothing without it.
+- Tests: `boot-open` against the fake relay with stand-ins for `sudo` and `cryptsetup` (one `keys` request, never `open`; `sudo -n` with the exact arguments of the sudoers file; decline exits 4; owner and mode applied); a lock leaves a boot volume alone; the unit, target and sudoers texts; `boot enable` without a terminal prints the commands and changes no system file; agents are refused. On Linux CI, with password-less `sudo` and `cryptsetup`: a real LUKS file created, closed, opened by `boot-open`, kept through `sealctl lock`, closed by `volume close`.
 
 ## 14. Backups
 

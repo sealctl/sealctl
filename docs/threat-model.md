@@ -35,8 +35,15 @@ machine when the phone approves. Wire formats and keys: [protocol.md](protocol.m
   the terminal); `unseal --all` is level 3: the number match, a signed plan the CLI cannot leave,
   and a two-hour delay away from a trusted place, announced on every paired machine and
   cancellable from any of them.
+- **An own-approval key kept for a session.** An `own` card offers "Allow once" first and "Allow for this session" second; the second is an explicit choice on the phone. The daemon then holds that one key in memory until the lock, like the store key, and uses it without asking only for the same agent (or no agent) that was allowed. A person who wants every use approved keeps answering "Allow once".
 - **Losing the phone or the machine.** The 24 words open every object (`sealctl recover`), and
   a phone restored from the same words has the same keys and pairings.
+
+- **Boot volumes (Linux, SPEC 13.1).** A volume in boot mode is unlocked at every boot only
+  after a tap on the phone: a stolen disk, or the machine booted elsewhere, gets nothing without
+  it. The sudoers file `boot enable` installs lets the owner run exactly the `cryptsetup open`,
+  `cryptsetup close`, `mount` and `umount` of that volume (and `chown`/`chmod` of its
+  mountpoint) as root without a password, nothing else.
 
 ## Not protected against
 
@@ -44,6 +51,9 @@ machine when the phone approves. Wire formats and keys: [protocol.md](protocol.m
   answers any process of the same user on its socket (peer uid checked). Mounted volumes are
   plain to anything running as you. Lock (`sealctl lock`, or from the phone) when you step
   away; the idle allowance does it for you.
+- **A mounted boot volume.** By design it stays mounted across locks, the idle allowance and
+  the hard stop: its key lives in the kernel (dm-crypt) and its files are plain to root and to
+  its owner until `sealctl volume close` or shutdown, as for any mounted LUKS volume.
 - **Malware that pretends to be you, not an agent.** Agent detection uses the environment
   variables agents set and, for the credential helpers, the agent's program among the parent
   processes; the helpers' check of who started them reads executable names. These guard
