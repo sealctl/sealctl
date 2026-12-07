@@ -5,6 +5,7 @@
 
 pub mod channel;
 pub mod client;
+pub(crate) mod files;
 pub mod session;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -578,6 +579,8 @@ pub struct Daemon {
     exiting: tokio::sync::watch::Sender<bool>,
     /// The same for restic, which runs on a blocking thread.
     stop_backups: Arc<std::sync::atomic::AtomicBool>,
+    /// The secret files it serves (SPEC 28.2).
+    files: files::Served,
     #[cfg(test)]
     t: testing::Hooks,
 }
@@ -684,6 +687,21 @@ pub struct ValuesReq {
     /// agent: the program that asked for the signature). Never from the socket.
     #[serde(skip)]
     pub about: Option<crate::desktop::About>,
+    /// Seal this value as the one name asked for, in place of the value there, once the use is
+    /// approved; nothing is read then (a tool's new secret file, SPEC 28.2). Never from the
+    /// socket.
+    #[serde(skip)]
+    pub replace: Option<NewValue>,
+}
+
+/// A value to seal in place of a secret's; its bytes never show in `Debug`.
+#[derive(Clone, Default)]
+pub struct NewValue(pub Zeroizing<Vec<u8>>);
+
+impl std::fmt::Debug for NewValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NewValue({} bytes)", self.0.len())
+    }
 }
 
 impl Daemon {
@@ -712,6 +730,7 @@ impl Daemon {
             volumes: tokio::sync::Mutex::new(()),
             exiting: tokio::sync::watch::channel(false).0,
             stop_backups: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            files: files::Served::default(),
             #[cfg(test)]
             t: testing::Hooks::default(),
         })
@@ -1442,7 +1461,31 @@ impl Daemon {
             }
         }
         let mut out = Vec::new();
-        for (name, h) in &headers {
+        if let Some(new) = &req.replace {
+            let [(name, _)] = headers.as_slice() else {
+                return Err(fail(exit::USAGE, "one secret is replaced at a time"));
+            };
+            // under the store's write lock, with the header read under it (a rewrap may have
+            // moved it meanwhile), as `store set --force` and `store mv` write
+            let _writing = store.lock_writes()?;
+            let h = store.header(name)?;
+            if h.mode == sealctl_core::sealed::Mode::OwnApproval {
+                // the key this use was approved with: the same object, a new value
+                let k = own_keys.get(&h.file_id).context("own key")?;
+                store.write(name, h.mode, k, &h.words, &new.0, Some(&h.file_id))?;
+            } else {
+                let words = store.id_file()?.map(|f| f.words).unwrap_or_default();
+                store.write(
+                    name,
+                    sealctl_core::sealed::Mode::StoreKey,
+                    &store_key,
+                    &words,
+                    &new.0,
+                    None,
+                )?;
+            }
+        }
+        for (name, h) in headers.iter().filter(|_| req.replace.is_none()) {
             let v = if h.mode == sealctl_core::sealed::Mode::OwnApproval {
                 let k = own_keys.get(&h.file_id).context("own key")?;
                 store.read(name, k)?
@@ -1468,7 +1511,7 @@ impl Daemon {
             });
             st.status_dirty = true;
         }
-        self.count_used(out.len() as u64);
+        self.count_used(req.names.len() as u64);
         Ok(out)
     }
 
@@ -1759,6 +1802,8 @@ impl Daemon {
                 channel,
             )
         };
+        // step 1 also wipes the values secret files keep for a second read (SPEC 28.2)
+        self.files.wipe_values(turn);
         let backups = was_open && !no_backup && reason != "words" && reason != "unpaired";
         let mut jobs = Vec::new();
         if backups {
@@ -2019,6 +2064,8 @@ impl Daemon {
 
     /// `status`.
     pub fn status(&self) -> Value {
+        // read before the state lock: the serving threads take it too
+        let files = files::status(self);
         let mut st = self.st();
         let n = self.now();
         // past its relay record's expiry, a delayed action is done or gone
@@ -2046,6 +2093,7 @@ impl Daemon {
             "words": st.words,
             "pending": st.pending,
             "keysHeld": st.keys.len() + usize::from(st.store_key.is_some()),
+            "files": files,
             "phoneHeard": (st.heard_at > 0).then_some(st.heard_at),
             "statusFailingSince": st.failing_since,
             "statusProblem": st.status_problem(n),
@@ -2509,6 +2557,8 @@ impl Daemon {
             && st.waiting_since.is_none()
             && !lock_running
             && n.saturating_sub(st.last_client) > 10 * 60 * 1000
+            // a reader of a served path waits in `open` until a daemon serves it again
+            && !self.files.any()
     }
 
     /// Whether the daemon has begun to exit.
@@ -2603,6 +2653,18 @@ impl Daemon {
                 Ok(json!({"keys": out, "words": words}))
             }
             "store" => self.op_store(&req, &ev).await,
+            "files" => {
+                if req["reload"].as_bool().unwrap_or(false) {
+                    if self.inproc {
+                        return Err(fail(
+                            exit::ERROR,
+                            "Secret files are served by the sealctl daemon; unset SEALCTL_NO_DAEMON.",
+                        ));
+                    }
+                    files::reload(self).await?;
+                }
+                Ok(json!({"files": files::status(self)}))
+            }
             "exit" => {
                 self.begin_exit();
                 self.lock("cli", true, false).await;
@@ -2773,6 +2835,11 @@ pub fn run(spawned: bool) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
         crate::ssh::start_agent(d.clone());
+        // the secret files of files.toml (SPEC 28.2)
+        if let Err(e) = files::reload(&d).await {
+            log::warn!("secret files: {e:#}");
+        }
+        files::start_checks(&d);
         // A daemon run by its login service brings the service file an earlier version
         // installed up to date, once it serves requests, without stopping itself (SPEC 6.1).
         if !spawned {
@@ -2813,7 +2880,10 @@ pub fn run(spawned: bool) -> Result<()> {
         // mismatch included.
         drop(listener);
         let _ = std::fs::remove_file(&sock);
+        // lock first, as any exit (SPEC 6.1, 6.5): keys and kept values go before anything else;
+        // then readers waiting in `open` wait on for the next daemon
         d.on_exit().await;
+        files::stop_all(&d).await;
         let _ = std::fs::remove_file(paths::ssh_agent_socket()?);
         Ok(())
     })

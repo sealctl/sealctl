@@ -43,7 +43,7 @@ signal-hook = "0.4"
 qrcode = { version = "0.15", default-features = false }
 jiff = "0.2"
 command-fds = "0.3"
-nix = { version = "0.32", default-features = false, features = ["fs", "user", "resource", "socket", "term", "process", "signal"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "user", "resource", "socket", "term", "process", "signal", "event", "inotify", "poll"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # proc_pidinfo, proc_pidpath and KERN_PROCARGS2: who started a credential helper

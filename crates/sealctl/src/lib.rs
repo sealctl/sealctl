@@ -16,6 +16,7 @@ pub mod daemon;
 pub mod desktop;
 pub mod dotenv;
 pub mod exit;
+pub mod files;
 pub mod git;
 pub mod guard;
 pub mod licence;

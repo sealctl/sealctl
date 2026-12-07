@@ -316,6 +316,7 @@ impl Session for Agent {
                     // nobody watches a terminal: git hides the signer's output
                     notify: true,
                     about,
+                    replace: None,
                 },
                 &ev,
             ),

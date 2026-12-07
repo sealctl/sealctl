@@ -489,7 +489,7 @@ impl Relay {
 /// Tests only (`test-hooks`): a number in the file `test-clock-ahead-ms` in the state folder is
 /// added, as a machine asleep that long would see it (the monotonic clock did not move); it is
 /// returned too. Always `None` otherwise.
-fn wall_clock() -> (u64, Option<u64>) {
+pub(crate) fn wall_clock() -> (u64, Option<u64>) {
     let n = crate::machine::now_ms();
     #[cfg(feature = "test-hooks")]
     {

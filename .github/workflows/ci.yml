@@ -143,6 +143,10 @@ jobs:
       # (test-hold-<point>) and a wall clock moved on (test-clock-ahead-ms), every test of the file
       - if: needs.changes.outputs.full != 'false' || contains(needs.changes.outputs.it, ' daemon ')
         run: cargo test --locked -p sealctl --features test-hooks --test daemon
+      # secret files: refusal notifications, an unanswered request, the re-read window on a moved
+      # wall clock (every test of the file, hooks included)
+      - if: needs.changes.outputs.full != 'false' || contains(needs.changes.outputs.it, ' files ')
+        run: cargo test --locked -p sealctl --features test-hooks --test files
       # sparse bundles: runs resumed after a kill, and a lock while an open mounts (the daemon's
       # `mount` hold point)
       - if: runner.os == 'macOS' && (needs.changes.outputs.full != 'false' || contains(needs.changes.outputs.it, ' volumes '))
