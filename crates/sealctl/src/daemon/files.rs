@@ -1039,7 +1039,8 @@ fn probe_once(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Probe {
     // descriptor shows only once it is back from `open`, which a busy machine can delay past a
     // first look (as a reader's, `find_reader`). Unseen, an agent's writer would be taken for a
     // person's program, which an Open session does not ask about: so it is looked for again for
-    // as long as the pipe is held to write, every 10 ms for [`FIND_LIMIT`], then every 250 ms.
+    // as long as the pipe is held to write, after 10 ms, then twice as long each time, up to every
+    // 250 ms (each look goes through every process of the user, which a busy machine makes slow).
     let since = Instant::now();
     let look = || {
         if test_writer_late(since) {
@@ -1049,6 +1050,7 @@ fn probe_once(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Probe {
     };
     let mut writer = look();
     let mut looked = Instant::now();
+    let mut pause = Duration::from_millis(10);
     let by = |w: &Option<Writer>| {
         w.as_ref()
             .map(|w| w.by.clone())
@@ -1060,16 +1062,10 @@ fn probe_once(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Probe {
         if ctl.stopped() {
             return Probe::Nothing;
         }
-        if writer.is_none() {
-            let every = if since.elapsed() < FIND_LIMIT {
-                Duration::from_millis(10)
-            } else {
-                Duration::from_millis(250)
-            };
-            if looked.elapsed() >= every {
-                writer = look();
-                looked = Instant::now();
-            }
+        if writer.is_none() && looked.elapsed() >= pause {
+            writer = look();
+            looked = Instant::now();
+            pause = (pause * 2).min(Duration::from_millis(250));
         }
         match f.read(&mut buf) {
             Ok(0) => break,

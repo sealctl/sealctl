@@ -709,14 +709,17 @@ fn a_declined_new_value_keeps_the_old_one() {
     let (env, path, value) = machine();
     import(&env, &path, &["--reader", "fakereader"]);
     lock(&env);
-    let ((code, _, _), asked) = env.with_phone(Answer::Deny, || {
-        let r = read_with(&env, &path, r#"printf %s junk > "$F""#, false).wait(30);
-        // the decline is in before the next request
-        std::thread::sleep(Duration::from_millis(500));
-        r
-    });
-    assert_eq!(code, 0);
-    assert_eq!(asked, vec!["Open"]);
+    let w = read_with(&env, &path, r#"printf %s junk > "$F""#, false);
+    // the request comes after the writer has ended (later on a busy machine): waited for, not
+    // timed
+    let mut seen = Vec::new();
+    let r = env
+        .block(env.phone.next(&mut seen, Duration::from_secs(20)))
+        .unwrap_or_else(|e| panic!("a request on the phone: {e:#}; {:?}", ls(&env)));
+    let asked = env.block(env.phone.auto(&r, &Answer::Deny)).unwrap();
+    assert_eq!(format!("{asked:?}"), "Open");
+    assert_eq!(w.wait(30).0, 0);
+    // the path's one thread takes the decline in before it serves the next reader
     assert!(sealed(&env).is_none());
     assert!(is_pipe(&path));
     let ((_, out, _), _) = env.with_phone(Answer::Session, || read(&env, &path).wait(20));
