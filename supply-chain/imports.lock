@@ -40,8 +40,8 @@ user-login = "BurntSushi"
 user-name = "Andrew Gallant"
 
 [[publisher.anyhow]]
-version = "1.0.104"
-when = "2026-07-18"
+version = "1.0.105"
+when = "2026-11-23"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
@@ -296,14 +296,29 @@ version = "0.2.46"
 when = "2026-11-15"
 trusted-publisher = "github:BurntSushi/jiff"
 
+[[publisher.jiff]]
+version = "1.1.0"
+when = "2026-12-02"
+trusted-publisher = "github:BurntSushi/jiff"
+
 [[publisher.jiff-core]]
 version = "0.1.8"
 when = "2026-11-15"
 trusted-publisher = "github:BurntSushi/jiff"
 
+[[publisher.jiff-core]]
+version = "1.1.0"
+when = "2026-12-02"
+trusted-publisher = "github:BurntSushi/jiff"
+
 [[publisher.jiff-static]]
 version = "0.2.46"
 when = "2026-11-15"
+trusted-publisher = "github:BurntSushi/jiff"
+
+[[publisher.jiff-static]]
+version = "1.1.0"
+when = "2026-12-02"
 trusted-publisher = "github:BurntSushi/jiff"
 
 [[publisher.jiff-tzdb]]
@@ -508,29 +523,29 @@ user-login = "tarcieri"
 user-name = "Tony Arcieri"
 
 [[publisher.serde]]
-version = "1.0.229"
-when = "2026-07-18"
+version = "1.0.230"
+when = "2026-12-08"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
 
 [[publisher.serde_core]]
-version = "1.0.229"
-when = "2026-07-18"
+version = "1.0.230"
+when = "2026-12-08"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
 
 [[publisher.serde_derive]]
-version = "1.0.229"
-when = "2026-07-18"
+version = "1.0.230"
+when = "2026-12-08"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
 
 [[publisher.serde_json]]
-version = "1.0.154"
-when = "2026-10-11"
+version = "1.0.157"
+when = "2026-12-07"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"

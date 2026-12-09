@@ -31,6 +31,24 @@ criteria = "safe-to-deploy"
 delta = "1.0.4 -> 1.0.5"
 notes = "1.0.4 -> 1.0.5 diff reviewed by an AI agent (Claude) on 2026-11-27: a deprecation note in the README and crate docs, changelog, version bumps and CI action pins; no code, macro, dependency or build changes; not a human audit."
 
+[[audits.clap]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "4.6.8 -> 4.6.10"
+notes = "4.6.8 -> 4.6.10 diff reviewed by an AI agent (Claude) on 2026-12-09: version bumps, the exact clap_builder and clap_derive pins move to 4.6.10 and 4.6.9, and a CHANGELOG link in the crate docs; no code, unsafe, build script or new dependency changes; not a human audit."
+
+[[audits.clap_builder]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "4.6.7 -> 4.6.10"
+notes = "4.6.7 -> 4.6.10 diff reviewed by an AI agent (Claude) on 2026-12-09: still forbid(unsafe_code), no build script; get_subcommands_containing iterates by reference instead of by index, override resolution walks the command's arguments instead of the matcher's ids, an unreachable! after the help subcommand is dropped, the doc logo URL moves to the main branch, and the optional unicase and unicode-width minimums move to 2.10.0 and 0.2.3; no I/O changes; not a human audit."
+
+[[audits.clap_derive]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "4.6.8 -> 4.6.9"
+notes = "4.6.8 -> 4.6.9 diff reviewed by an AI agent (Claude) on 2026-12-09: one line of generated code for a flattened Option<Args> now binds the group_id() result to let _ (silences an unused-result lint); no unsafe, no build script, no file, process or network access at compile time; not a human audit."
+
 [[audits.curve25519-dalek]]
 who = "AI agent (Claude) for sealctl <support@sealctl.com>"
 criteria = "safe-to-deploy"
@@ -55,6 +73,12 @@ criteria = "safe-to-deploy"
 version = "3.0.0"
 notes = "3.0.0 reviewed by an AI agent (Claude) on 2026-11-27: no build script, no proc macros, no unsafe code (forbid(unsafe_code) outside test and batch); no_std, no file, network, process or environment access in library code (test vectors and DER fixtures only in tests); secret keys zeroize on drop and compare in constant time, signing keys derive their own verifying key, verify_strict rejects small-order points; curve arithmetic is curve25519-dalek's; not a cryptographic review, not a human audit."
 
+[[audits.env_logger]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "0.11.11 -> 0.11.12"
+notes = "0.11.11 -> 0.11.12 diff reviewed by an AI agent (Claude) on 2026-12-09: edition 2024 and MSRV 1.85, the optional jiff dependency moves to 1.0.1, Self instead of type names, io::Error::other, lint reasons and new clippy lint settings; the only new unsafe blocks wrap env::set_var and remove_var in its own unit tests (required by edition 2024); no build script, no new I/O in library code; not a human audit."
+
 [[audits.getrandom]]
 who = "AI agent (Claude) for sealctl <support@sealctl.com>"
 criteria = "safe-to-deploy"
@@ -73,11 +97,23 @@ criteria = "safe-to-deploy"
 version = "0.15.1"
 notes = "0.15.1 reviewed by an AI agent (Claude) on 2026-11-27: no build script, no proc macros, no unsafe code; no_std, no file, network, process or environment access outside cfg(test) KAT tests; OS randomness through the default getrandom feature; secrets zeroize, the sequence counter is overflow-checked, malformed keys and ciphertexts return errors; panics are limited to API misuse in modes and KEM/KDF combinations sealctl does not enable; not a cryptographic review, not a human audit."
 
+[[audits.hpke]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-deploy"
+delta = "0.15.1 -> 0.15.2"
+notes = "0.15.1 -> 0.15.2 diff reviewed by an AI agent (Claude) on 2026-12-09: adds XWingRejectNonContrib, an X-Wing variant whose decapsulation fails when the X25519 shared secret is all zeros, built only with the mlkem and x25519 features (sealctl enables alloc, x25519 and chacha, so x-wing is not in its tree); x-wing minimum moves to 0.1.1; doc fixes, tests and AGENTS.md, CONTRIBUTING.md and SECURITY.md; no build script, no unsafe, no I/O; not a cryptographic review, not a human audit."
+
 [[audits.libc]]
 who = "AI agent (Claude) for sealctl <support@sealctl.com>"
 criteria = "safe-to-deploy"
 version = "0.2.191"
 notes = "0.2.191 reviewed by an AI agent (Claude) on 2026-11-27: build.rs read in full (runs $RUSTC --version, through RUSTC_WRAPPER if set, and freebsd-version or emcc only for those targets; reads environment variables and emits cfgs only, writes no files); every function body across all targets extracted and every one containing unsafe read (FD_* and CPU_* use checked indexing, CMSG_* mirror the C macros' pointer arithmetic); macros.rs read; extern declarations, types and constants scanned for anything else, not compared against platform headers; no I/O of its own; not a human audit."
+
+[[audits.nix]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "0.31.4 -> 0.32.0"
+notes = "0.31.4 -> 0.32.0 diff reviewed by an AI agent (Claude) on 2026-12-09: build.rs unchanged; accept and accept4 take AsFd and wrap the descriptor returned on success in OwnedFd; vmsplice becomes an unsafe fn with documented safety requirements; new Linux SO_MARK control message read with read_unaligned like its neighbours, new RcvMark and TcpCork socket options, prctl enabled on Android, SEEK_DATA/SEEK_HOLE on Android, getres/setres on Redox, ioctl on Haiku; doc examples switch from pin! to Box::pin; the rest is tests and changelog; not a human audit."
 
 [[audits.pin-project-lite]]
 who = "AI agent (Claude) for sealctl <support@sealctl.com>"
@@ -90,6 +126,18 @@ who = "AI agent (Claude) for sealctl <support@sealctl.com>"
 criteria = "safe-to-deploy"
 version = "6.0.0"
 notes = "6.0.0 reviewed by an AI agent (Claude) on 2026-11-27: no build script, no proc macros, no_std; every function body read; the only library unsafe is two transmutes in Guid::from_bytes and as_bytes, sound for a repr(C) 16-byte struct of byte fields without padding; the rest is UEFI type, constant and function-pointer definitions, not checked against the UEFI specification; no I/O; not a human audit."
+
+[[audits.toml]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-deploy"
+delta = "1.2.1+spec-1.1.0 -> 1.2.3+spec-1.1.0"
+notes = "1.2.1 -> 1.2.3 diff reviewed by an AI agent (Claude) on 2026-12-09: version bump and the toml_parser minimum moves to 1.1.7; no code changes; not a human audit."
+
+[[audits.toml_parser]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-deploy"
+delta = "1.1.5+spec-1.1.0 -> 1.1.7+spec-1.1.0"
+notes = "1.1.5 -> 1.1.7 diff reviewed by an AI agent (Claude) on 2026-12-09: still no unsafe in the changed code, no build script or I/O; the recursion guard now also bounds dotted-key depth (keys past max_depth become errors and the depth resets at each key-value separator and table header), and ignore_to_value_close returns the closing span so the caller closes the rejected array or inline table (keeps the depth counter balanced after a rejected value), with unit tests; not a human audit."
 
 [[audits.typenum]]
 who = "AI agent (Claude) for sealctl <support@sealctl.com>"
