@@ -142,6 +142,11 @@ pub struct App {
     maintenance_calls: Arc<Mutex<Vec<(u64, String)>>>,
     /// Waits counted for a machine on top of its own (as if open on other sockets).
     other_waits: Arc<Mutex<HashMap<String, usize>>>,
+    /// While set, a developer relay's key (relay SPEC 3.19): every call but health without it in
+    /// `X-Sealctl-Staging-Key` answers `401 staging_key`.
+    relay_key: Arc<Mutex<Option<String>>>,
+    /// Calls answered `401 staging_key`.
+    keyless_calls: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Open waits per machine (protocol.md, Limits).
@@ -197,6 +202,8 @@ impl FakeRelay {
             maintenance: Arc::default(),
             maintenance_calls: Arc::default(),
             other_waits: Arc::default(),
+            relay_key: Arc::default(),
+            keyless_calls: Arc::default(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let a2 = app.clone();
@@ -220,6 +227,17 @@ impl FakeRelay {
             app,
             _rt: Some(h),
         }
+    }
+
+    /// From now on every call but health must carry `key` in `X-Sealctl-Staging-Key`, as a
+    /// staging relay with `STAGING_KEY` set (relay SPEC 3.19); `None` turns the check off.
+    pub fn require_relay_key(&self, key: Option<&str>) {
+        *self.app.relay_key.lock().unwrap() = key.map(str::to_owned);
+    }
+
+    /// Calls answered `401 staging_key` so far.
+    pub fn keyless_calls(&self) -> u64 {
+        self.app.keyless_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Changes options while running.
@@ -480,6 +498,14 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
             200,
             json!({"ok": true, "env": "fake", "version": "test", "time": now_ms() / 1000}),
         );
+    }
+    let want = app.relay_key.lock().unwrap().clone();
+    if let Some(want) = want {
+        if header(&parts, "x-sealctl-staging-key").as_deref() != Some(want.as_str()) {
+            app.keyless_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return err(401, "staging_key");
+        }
     }
     // signature
     let (Some(key), Some(time), Some(sig)) = (

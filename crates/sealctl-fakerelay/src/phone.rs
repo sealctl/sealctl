@@ -53,6 +53,8 @@ pub struct Phone {
     /// Machines paired by this phone.
     pub machines: std::sync::Mutex<Vec<Machine>>,
     words: Vec<String>,
+    /// A developer relay's key, sent as `X-Sealctl-Staging-Key` (relay SPEC 3.19).
+    relay_key: Option<String>,
 }
 
 fn unix() -> u64 {
@@ -87,7 +89,14 @@ impl Phone {
             failures: std::sync::atomic::AtomicU32::new(0),
             machines: std::sync::Mutex::new(Vec::new()),
             words: words.list(),
+            relay_key: None,
         }
+    }
+
+    /// Sends `key` as `X-Sealctl-Staging-Key` on every call (a staging relay with `STAGING_KEY`).
+    pub fn with_relay_key(mut self, key: Option<String>) -> Phone {
+        self.relay_key = key.filter(|k| !k.is_empty());
+        self
     }
 
     /// The 24 words (for tests that type them into `--words` or `recover`).
@@ -134,6 +143,9 @@ impl Phone {
             .header("Sealctl-Key", h.key)
             .header("Sealctl-Time", h.time)
             .header("Sealctl-Signature", h.signature);
+        if let Some(k) = &self.relay_key {
+            rb = rb.header("X-Sealctl-Staging-Key", k);
+        }
         if !bytes.is_empty() {
             rb = rb.header("Content-Type", "application/json").body(bytes);
         }

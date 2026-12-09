@@ -114,6 +114,7 @@ crates/sealctl/tests/migrate.rs             migrate
 crates/sealctl/tests/pairing.rs             pairing
 crates/sealctl/tests/project.rs             project
 crates/sealctl/tests/recover.rs             recover
+crates/sealctl/tests/relay_key.rs           relay_key
 crates/sealctl/tests/scan.rs                scan
 crates/sealctl/tests/seal_from.rs           seal_from
 crates/sealctl/tests/secrets.rs             secrets

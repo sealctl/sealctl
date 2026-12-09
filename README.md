@@ -190,6 +190,7 @@ relay running (`--seats N` for a team, `--code` to claim a seat). After 30 days 
 | --- | --- |
 | `SEALCTL_RELAY` / `--relay` | Relay origin (default `https://relay.sealctl.com`); recorded at pairing |
 | `SEALCTL_NO_DAEMON=1` | No daemon: each command asks the phone itself |
+| `SEALCTL_RELAY_KEY` | A developer relay's key (a staging relay closed to the public), sent on every relay call; never logged. The public relay needs none |
 | `SEALCTL_AGENT=1` | Treat this process as inside an AI agent |
 | `SEALCTL_AGENT=0` | Turn agent detection off (yours to set: the agent hooks deny an agent setting it). When an agent's own variable is set too, sealctl says so once on stderr |
 | `SEALCTL_NO_MASK=1` | No masking in `sealctl run` (ignored inside an agent) |
@@ -205,6 +206,8 @@ error, 7 relay limit, 8 refused (agent or no terminal), 9 not found, 10 wrong wo
 ```sh
 cargo test                                  # unit tests, and the CLI against an in-process fake relay
 SEALCTL_TEST_RELAY=https://<relay> cargo test   # the same end-to-end tests against a live relay
+# a relay that asks for a developer key: give it to the tests (sealctl and the scripted phone)
+sealctl run -e SEALCTL_RELAY_KEY=<secret name> -- env SEALCTL_TEST_RELAY=https://<relay> cargo test
 SEALCTL_RELAY=https://<relay> scripts/pair-test.sh   # pair a real phone with a throwaway HOME
 ```
 

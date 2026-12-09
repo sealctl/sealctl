@@ -22,6 +22,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `--reader`. `file stop`, `file renew` and `--any-reader` are refused inside an agent and
   denied by the agent hooks.
 
+- `SEALCTL_RELAY_KEY`: for a developer relay that asks for a key, sent as
+  `X-Sealctl-Staging-Key` on every relay call and WebSocket upgrade; never logged. The public
+  relay does not ask for one.
+
 ### Changed
 
 - A request an AI agent makes now shows the desktop notification `Approve on your phone` too.
