@@ -230,7 +230,13 @@ notifications = false                    # no desktop notifications (5.2, 6.6); 
 
 `Waiting for your phone` is printed once on stderr in every context, because agents read it too.
 
-**Desktop notifications.** Where nobody sees that line, the daemon also shows a desktop notification while the request waits: the SSH agent (SSH logins, and git signing, whose output git hides), the credential helpers (`sealctl git credential`, `sealctl aws credentials`), secret files (28.2), the backup schedule, the session these open, and any command whose stderr is not a terminal outside an agent. These always notify, also when an AI agent made the request and when the daemon was started from an agent's shell. A command an AI agent runs notifies too: the agent reads the line, but only the person can approve, and they may be working elsewhere while a background session waits. A command whose stderr a person reads at a terminal gets the line only.
+**Desktop notifications.** Where the person who approves does not see that line, the daemon also shows a desktop notification while the request waits:
+
+- the SSH agent (SSH logins, and git signing, whose output git hides), the credential helpers (`sealctl git credential`, `sealctl aws credentials`), secret files (28.2), the backup schedule and the session these open: always, also when an AI agent made the request and when the daemon was started from an agent's shell;
+- any command an AI agent runs: the agent reads the line, but only the person can approve, and they may be working elsewhere while a background session waits;
+- any other command whose stderr is not a terminal (a pipe or a service).
+
+Only a command whose stderr a person reads at a terminal gets the line alone.
 
 - Title `Approve on your phone`. The text names the request in the words of the phone's Activity rows, then the repository and the agent after ` · `; names only, never values (table below).
 - When the answer comes, the same notification is replaced: `Signed` (git signatures) or `Approved`, gone after 5 seconds; `Declined`; `Expired: nothing was signed` (signatures and SSH logins), `Expired: nothing was opened`, `Expired: nothing was backed up`, `Expired: nothing was used`, kept in the notification list. A request withdrawn (Ctrl-C) or failed on the relay takes it away.

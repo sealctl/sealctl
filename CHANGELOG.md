@@ -22,6 +22,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   `--reader`. `file stop`, `file renew` and `--any-reader` are refused inside an agent and
   denied by the agent hooks.
 
+### Changed
+
+- A request an AI agent makes now shows the desktop notification `Approve on your phone` too.
+  The agent reads `Waiting for your phone`, but only you can approve, and a background session's
+  request used to wait unnoticed until it expired (SPEC 5.2).
+
 ### Fixed
 
 - `sealctl run` passes the program's output on as it arrives: masking holds back only a tail that
