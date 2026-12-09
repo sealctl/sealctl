@@ -662,21 +662,22 @@ fn a_file_put_in_the_pipes_place_is_sealed_and_the_pipe_put_back() {
     {
         let new = canary();
         let script = script.replace("NEW", &new);
-        let before = sealed(&env);
-        let ((code, _, err), asked) = env.with_phone(Answer::Once, || {
-            let r = read_with(&env, &path, &script, false).wait(30);
-            assert!(
-                until(30, || sealed(&env) != before && is_pipe(&path)),
-                "case {n}: {:?}",
-                ls(&env)
-            );
-            r
-        });
+        let (code, _, err) = read_with(&env, &path, &script, false).wait(30);
         assert_eq!(code, 0, "case {n}: {err}");
-        assert_eq!(asked, vec!["Open"], "case {n}");
+        // The request to seal it, waited for and answered here. (`lastSealed` cannot tell the two
+        // cases apart: its time is whole seconds and both are "a program".)
+        let mut seen = Vec::new();
+        let r = env
+            .block(env.phone.next(&mut seen, Duration::from_secs(30)))
+            .unwrap_or_else(|e| panic!("case {n}: a request on the phone: {e:#}; {:?}", ls(&env)));
+        let asked = env.block(env.phone.auto(&r, &Answer::Once)).unwrap();
+        assert_eq!(format!("{asked:?}"), "Open", "case {n}");
+        assert!(until(30, || is_pipe(&path)), "case {n}: {:?}", ls(&env));
         assert!(!tmp.exists());
+        // the path's one thread seals the new value before it serves the next reader
         let (_, out, _) = env.with_phone(Answer::Once, || read(&env, &path).wait(20)).0;
-        assert_eq!(out, new, "case {n}");
+        assert_eq!(out, new, "case {n}: {:?}", ls(&env));
+        assert!(sealed(&env).is_some());
     }
 }
 
@@ -929,30 +930,113 @@ fn a_default_name_another_path_uses_is_refused() {
     assert_eq!(out, "first-value-1234");
 }
 
-/// A tool that writes a plain file over the pipe while `file stop` waits for the phone keeps it:
-/// the stored value is not renamed over the newer file.
-#[test]
-fn stop_leaves_a_file_a_tool_wrote_during_the_approval() {
-    let (env, path, _) = machine();
-    import(&env, &path, &["--reader", "fakereader"]);
-    lock(&env);
-    let p = path.to_str().unwrap();
-    let mut child = env
+/// `sealctl file stop` started in the background (its request waits on the phone).
+fn stop_in_background(env: &Env, path: &Path) -> std::process::Child {
+    let child = env
         .cmd()
-        .args(["file", "stop", p])
+        .args(["file", "stop", path.to_str().unwrap()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     // the request waits on the phone
-    assert!(until(30, || env.run(&["status"]).1.contains("Waiting")));
-    std::fs::remove_file(&path).unwrap();
-    std::fs::write(&path, "newer-credential").unwrap();
-    let (status, _) = env.with_phone(Answer::Session, || child.wait().unwrap());
-    assert!(status.success());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer-credential");
+    assert!(
+        until(30, || env.run(&["status"]).1.contains("Waiting")),
+        "{}",
+        env.run(&["status"]).1
+    );
+    child
+}
+
+/// Waits `secs` at most for `child`, reading its stderr meanwhile; killed and failed with what
+/// the path is and what `file ls` says when it takes longer.
+fn finish(env: &Env, path: &Path, mut child: std::process::Child, secs: u64) -> (bool, String) {
+    use std::io::Read;
+    let mut stderr = child.stderr.take().unwrap();
+    let err = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let mut status = None;
+    if !until(secs, || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    }) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "it did not end within {secs} s: {}; the path: {:?}; {:?}",
+            err.join().unwrap(),
+            std::fs::symlink_metadata(path).map(|m| m.file_type()),
+            ls(env)
+        );
+    }
+    (status.unwrap().success(), err.join().unwrap())
+}
+
+/// A tool's new file renamed over the pipe (never a moment with nothing there, which the daemon
+/// would fill with a new pipe).
+fn put_plain(path: &Path, text: &str) {
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+/// The bytes of the plain file at `path`; fails, instead of waiting for a writer, when it is not
+/// one (a pipe left behind).
+fn plain_text(path: &Path) -> String {
+    let m = std::fs::symlink_metadata(path).unwrap();
+    assert!(m.file_type().is_file(), "{:?} is not a plain file", m.file_type());
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// A tool that writes a plain file over the pipe while `file stop` waits for the phone keeps it:
+/// the stored value is not renamed over the newer file. (The tool still holds the file, so the
+/// daemon cannot take it in first: that case is the next test.)
+#[test]
+fn stop_leaves_a_file_a_tool_wrote_during_the_approval() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    lock(&env);
+    let child = stop_in_background(&env, &path);
+    put_plain(&path, "newer-credential");
+    let held = std::fs::File::open(&path).unwrap();
+    let ((ok, err), _) = env.with_phone(Answer::Session, || finish(&env, &path, child, 60));
+    drop(held);
+    assert!(ok, "{err}");
+    assert!(err.contains("the plain file there is left as it is"), "{err}");
+    assert_eq!(plain_text(&path), "newer-credential");
     assert!(ls(&env).is_empty());
+}
+
+/// A tool's file the daemon takes in while `file stop` waits for the phone (sealed in place of
+/// the secret, the pipe made again) is not lost, and no pipe is left that nobody serves: either
+/// stop finds the file given back and leaves it, or it finds the new value sealed, writes no old
+/// one, and the path is served again with the new one.
+#[test]
+fn stop_racing_the_daemon_taking_a_tools_file_in_loses_nothing() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    lock(&env);
+    let child = stop_in_background(&env, &path);
+    put_plain(&path, "newer-credential");
+    // taken in: removed and the pipe made again, its sealing waits on the phone too
+    assert!(until(20, || is_pipe(&path)), "{:?}", ls(&env));
+    let ((ok, err), _) = env.with_phone(Answer::Session, || finish(&env, &path, child, 60));
+    if ok {
+        assert!(err.contains("left as it is"), "{err}");
+        assert_eq!(plain_text(&path), "newer-credential");
+        assert!(ls(&env).is_empty());
+    } else {
+        assert!(err.contains("Run the command again"), "{err}");
+        assert!(is_pipe(&path));
+        assert_eq!(ls(&env)[0]["state"], "serving", "{:?}", ls(&env));
+        let ((_, out, _), _) = env.with_phone(Answer::Session, || read(&env, &path).wait(20));
+        assert_eq!(out, "newer-credential");
+    }
 }
 
 /// When files.toml cannot be saved after the approval, import puts the file back as it was: no

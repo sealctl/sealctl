@@ -411,6 +411,14 @@ pub fn stop(path: &Path, keep: bool) -> Result<()> {
     let (_, e) = served(&path)?;
     let found = super::look(&path)?;
     let back = !keep && matches!(found, Found::Pipe(..) | Found::Missing);
+    // which sealed value the phone is asked for: the daemon may seal a newer one meanwhile
+    let sealed = || {
+        Store::configured()
+            .and_then(|s| s.header(&e.secret))
+            .map(|h| h.nonce)
+            .ok()
+    };
+    let asked = sealed();
     let value = if back {
         super::check_folder(&path)?;
         let mut v = client::values(std::slice::from_ref(&e.secret), None)?;
@@ -418,14 +426,32 @@ pub fn stop(path: &Path, keep: bool) -> Result<()> {
     } else {
         None
     };
-    // look again after the phone's approval: a tool may have written a plain file meanwhile,
-    // which is left as it is
-    let found = super::look(&path)?;
-    // read again after the phone's approval: another file command may have changed it
+    // Not served any more before the path is looked at again: the reload ends the path's thread
+    // in the daemon, which may be taking in a plain file a tool wrote during the approval.
+    // Looked at before that, the file could still be taken in (sealed, the pipe made again)
+    // after this command left it, which left a pipe nobody serves. The list is read again after
+    // the phone's approval: another file command may have changed it.
     let mut list = Files::load()?;
     list.remove(&path);
     list.save()?;
     client::files_reload_if_running()?;
+    // a tool may have written a plain file meanwhile, which is left as it is
+    let found = super::look(&path)?;
+    // the daemon took a tool's new file in during the approval and sealed it: the value asked
+    // for is the old one, so nothing is written, and the path is served again with the new one
+    if back && matches!(found, Found::Pipe(..) | Found::Missing) && sealed() != asked {
+        let mut list = Files::load()?;
+        list.set(e.clone());
+        list.save()?;
+        client::files_reload_if_running()?;
+        return Err(fail(
+            exit::ERROR,
+            format!(
+                "A program wrote a new {shown} while your phone was asked; sealctl sealed it as {} and serves it. Run the command again.",
+                e.secret
+            ),
+        ));
+    }
     match (found, value) {
         (Found::Pipe(..) | Found::Missing, Some(v)) => {
             // in place of the pipe at once: written beside it and renamed over it

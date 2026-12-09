@@ -449,9 +449,13 @@ fn send(cmd: Cmd) {
     }
     #[cfg(not(test))]
     {
-        #[cfg(feature = "test-hooks")]
+        // A test that reads the notifications from a file: a build without the test hooks (a
+        // test binary run against a `sealctl` built without them) shows none either, so a test
+        // never puts a notification on the desktop of the machine it runs on.
         if let Some(log) = std::env::var_os("SEALCTL_TEST_NOTIFY_LOG") {
+            #[cfg(feature = "test-hooks")]
             test_log(&log, &cmd);
+            let _ = (log, cmd);
             return;
         }
         use tokio::sync::mpsc::UnboundedSender;
@@ -484,7 +488,7 @@ fn send(cmd: Cmd) {
 }
 
 /// `SEALCTL_TEST_NOTIFY_LOG` (test-hooks builds): notifications are written to this file, one
-/// line each, instead of being shown.
+/// line each, instead of being shown (other builds show none while it is set).
 #[cfg(all(feature = "test-hooks", not(test)))]
 fn test_log(path: &std::ffi::OsStr, cmd: &Cmd) {
     use std::io::Write;
