@@ -116,16 +116,31 @@ pub fn unattended() {
     UNATTENDED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a request also shows a desktop notification while it waits (SPEC 5.2).
+///
+/// A person at a terminal reads `Waiting for your phone` on stderr and gets the line only. An
+/// agent reads that line too, but only the person can approve, and they may be working elsewhere
+/// (a background session): an agent's request notifies. So do a pipe or service whose stderr goes
+/// nowhere and an unattended helper.
+fn notifies(reader: term::Reader, stderr_tty: bool, unattended: bool) -> bool {
+    unattended
+        || match reader {
+            term::Reader::Agent(_) => true,
+            term::Reader::Pipe => !stderr_tty,
+            term::Reader::Person => false,
+        }
+}
+
 /// Sends `op` and returns the answer; errors keep their exit codes.
 pub fn call(mut op: Value) -> Result<Value> {
     op["v"] = json!(1);
     op["cli"] = json!(VERSION);
     if op.get("notify").is_none() {
-        // A person at a terminal and an agent both read `Waiting for your phone` on stderr; a
-        // pipe or service with stderr going nowhere, or an unattended helper, gets a
-        // notification
-        let silent = term::reader() == term::Reader::Pipe && !term::stderr_tty();
-        op["notify"] = json!(silent || UNATTENDED.load(std::sync::atomic::Ordering::Relaxed));
+        op["notify"] = json!(notifies(
+            term::reader(),
+            term::stderr_tty(),
+            UNATTENDED.load(std::sync::atomic::Ordering::Relaxed),
+        ));
     }
     if no_daemon() {
         return call_here(op);
@@ -322,4 +337,34 @@ pub fn store_set(name: &str, value: &[u8], own: bool, force: bool) -> Result<()>
 pub fn store_mv(old: &str, new: &str) -> Result<()> {
     call(json!({"op": "store", "action": "mv", "name": old, "new": new}))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::notifies;
+    use crate::term::Reader;
+
+    #[test]
+    fn an_agents_request_notifies() {
+        // the person who approves does not read the agent's output (a background session)
+        assert!(notifies(Reader::Agent("Claude Code"), true, false));
+        assert!(notifies(Reader::Agent("Claude Code"), false, false));
+    }
+
+    #[test]
+    fn a_person_at_a_terminal_gets_the_line_only() {
+        assert!(!notifies(Reader::Person, true, false));
+    }
+
+    #[test]
+    fn a_pipe_notifies_only_when_stderr_goes_nowhere() {
+        assert!(notifies(Reader::Pipe, false, false));
+        assert!(!notifies(Reader::Pipe, true, false));
+    }
+
+    #[test]
+    fn unattended_helpers_always_notify() {
+        assert!(notifies(Reader::Person, true, true));
+        assert!(notifies(Reader::Pipe, true, true));
+    }
 }
