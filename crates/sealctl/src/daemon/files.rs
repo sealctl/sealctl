@@ -72,6 +72,9 @@ const TAKE_LIMIT: Duration = Duration::from_secs(30);
 /// A plain file put in the pipe's place is taken in once it has not changed for this long and no
 /// program holds it.
 const STILL: Duration = Duration::from_millis(300);
+/// How long stopping a path waits for its thread to end. The thread looks at the stop at least
+/// every 250 ms (writing a value to a slow reader aside), which a busy machine can make slow.
+const HALT_LIMIT: Duration = Duration::from_secs(15);
 /// The signal that wakes a path's thread from `open`.
 const WAKE_SIGNAL: libc::c_int = libc::SIGUSR2;
 
@@ -263,14 +266,15 @@ impl Ctl {
         }
     }
 
+    /// Stops serving with `status`, without telling the user; the status it had.
+    fn mark(&self, status: Status) -> Status {
+        self.stop.store(true, Ordering::SeqCst);
+        std::mem::replace(&mut lock(&self.state).status, status)
+    }
+
     /// Stops serving with `status`; tells the user when it was serving until now.
     fn end(&self, status: Status, notice: Option<String>) {
-        self.stop.store(true, Ordering::SeqCst);
-        let was = {
-            let mut s = lock(&self.state);
-            std::mem::replace(&mut s.status, status)
-        };
-        if was == Status::Serving {
+        if self.mark(status) == Status::Serving {
             if let Some(n) = notice {
                 log::warn!("{n}");
                 desktop::notice(&n);
@@ -278,7 +282,9 @@ impl Ctl {
         }
     }
 
-    /// Stops the thread: wakes it until it ends, for 3 seconds at most.
+    /// Stops the thread: wakes it until it ends, for [`HALT_LIMIT`] at most. A reload waits for
+    /// this, so `file stop` looks at the path only once the thread no longer changes it (a plain
+    /// file the thread was taking in is sealed and the pipe made again, or given back).
     fn halt(&self) {
         self.stop.store(true, Ordering::SeqCst);
         {
@@ -291,11 +297,19 @@ impl Ctl {
         let Some(rx) = lock(&self.done).take() else {
             return;
         };
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + HALT_LIMIT;
         loop {
             self.wake();
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    log::warn!(
+                        "secret files: the thread of {} did not end within {} seconds",
+                        self.shown(),
+                        HALT_LIMIT.as_secs()
+                    );
+                    break;
+                }
                 _ => break,
             }
         }
@@ -1207,20 +1221,23 @@ fn adopt(
 /// 0600 file, and the path is not served any more (`file import` takes it in later).
 fn give_back(ctl: &Ctl, value: &[u8], by: &str, why: &str) {
     let shown = ctl.shown();
-    match paths::write_private(&ctl.entry.path, value) {
-        Ok(()) => ctl.end(
-            Status::Replaced,
-            Some(format!(
-                "{shown} was not sealed: {why}. It is a plain file again and sealctl stopped serving it. Run: sealctl file import {shown}"
-            )),
+    // not served before the file is there: `file ls` never shows a plain file as served
+    let was = ctl.mark(Status::Replaced);
+    let n = match paths::write_private(&ctl.entry.path, value) {
+        Ok(()) => format!(
+            "{shown} was not sealed: {why}. It is a plain file again and sealctl stopped serving it. Run: sealctl file import {shown}"
         ),
-        Err(we) => ctl.end(
-            Status::Failed(format!("not served: {}", exit::message_of(&we))),
-            Some(format!(
+        Err(we) => {
+            ctl.mark(Status::Failed(format!("not served: {}", exit::message_of(&we))));
+            format!(
                 "sealctl did not seal the new {shown} from {by}: {why}; it could not write it back: {}",
                 exit::message_of(&we)
-            )),
-        ),
+            )
+        }
+    };
+    if was == Status::Serving {
+        log::warn!("{n}");
+        desktop::notice(&n);
     }
 }
 
