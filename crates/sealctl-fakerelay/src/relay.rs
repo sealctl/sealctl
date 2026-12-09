@@ -145,8 +145,8 @@ pub struct App {
     /// While set, a developer relay's key (relay SPEC 3.19): every call but health without it in
     /// `X-Sealctl-Staging-Key` answers `401 staging_key`.
     relay_key: Arc<Mutex<Option<String>>>,
-    /// Calls answered `401 staging_key`.
-    keyless_calls: Arc<std::sync::atomic::AtomicU64>,
+    /// Calls answered `401 staging_key`: `METHOD path`, in order.
+    keyless_calls: Arc<Mutex<Vec<String>>>,
 }
 
 /// Open waits per machine (protocol.md, Limits).
@@ -237,7 +237,24 @@ impl FakeRelay {
 
     /// Calls answered `401 staging_key` so far.
     pub fn keyless_calls(&self) -> u64 {
-        self.app.keyless_calls.load(std::sync::atomic::Ordering::SeqCst)
+        self.app.keyless_calls.lock().unwrap().len() as u64
+    }
+
+    /// Calls answered `401 staging_key` whose `METHOD path` contains `part`.
+    pub fn keyless_calls_to(&self, part: &str) -> u64 {
+        let calls = self.app.keyless_calls.lock().unwrap();
+        calls.iter().filter(|c| c.contains(part)).count() as u64
+    }
+
+    /// Closes every open machine socket with 1012 (the relay restarting), without a
+    /// maintenance window: the machines reconnect after their usual wait.
+    pub fn restart_machine_sockets(&self) {
+        let mut g = self.app.inner.lock().unwrap();
+        for p in g.phones.values_mut() {
+            for (_, t) in p.machine_sockets.drain() {
+                let _ = t.send(Out::Restart);
+            }
+        }
     }
 
     /// Changes options while running.
@@ -503,7 +520,9 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
     if let Some(want) = want {
         if header(&parts, "x-sealctl-staging-key").as_deref() != Some(want.as_str()) {
             app.keyless_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                .lock()
+                .unwrap()
+                .push(format!("{} {path}", parts.method));
             return err(401, "staging_key");
         }
     }

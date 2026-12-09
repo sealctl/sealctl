@@ -136,3 +136,51 @@ fn every_relay_call_carries_the_key() {
     // the key is in no file sealctl wrote (config, state, daemon.log with debug logging)
     assert_eq!(files_with(env.h(), &key), Vec::<std::path::PathBuf>::new());
 }
+
+/// A daemon without the key (the relay turned it on after the daemon started) meets
+/// `401 staging_key` on its machine socket: a final answer, so the channel stops after one
+/// try and says why in `daemon.log`, instead of reconnecting for as long as it runs.
+#[test]
+fn a_daemon_without_the_key_stops_its_channel() {
+    let mut env = Env::fake(Options::default());
+    let m = env.pair();
+    let env = env;
+    let fake = env.fake.as_ref().unwrap();
+    let ((code, _, err), _) = env.with_phone(Answer::Session, || {
+        env.run_in(&["secret", "set", "dev/x"], format!("{}\n", canary()).as_bytes())
+    });
+    assert_eq!(code, 0, "{err}");
+    let phone = env.phone.id();
+    let t = Instant::now();
+    while !fake.machine_socket_open(&phone, &m.key) && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(fake.machine_socket_open(&phone, &m.key), "no machine socket");
+
+    // the relay asks for a key from now on, and drops the socket (a restart)
+    fake.require_relay_key(Some(&canary()));
+    fake.restart_machine_sockets();
+    let t = Instant::now();
+    while fake.keyless_calls_to("/socket") == 0 && t.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        fake.keyless_calls_to("/socket"),
+        1,
+        "the channel did not try again"
+    );
+    // its next tries would come after 4 s, then 8 s: none comes
+    std::thread::sleep(Duration::from_secs(9));
+    assert_eq!(
+        fake.keyless_calls_to("/socket"),
+        1,
+        "the channel retried a final answer"
+    );
+    let log = std::fs::read_to_string(env.h().join("s/sealctl/daemon.log")).unwrap_or_default();
+    assert_eq!(log.matches("machine channel stopped").count(), 1, "{log}");
+    assert!(
+        log.contains("This relay needs a developer key: set SEALCTL_RELAY_KEY."),
+        "{log}"
+    );
+    env.stop_daemon();
+}
