@@ -803,9 +803,11 @@ fn an_agent_writer_is_named_on_the_card() {
         true,
     );
     let mut seen = Vec::new();
+    // without one, `file ls` shows whether the value was sealed, and as whose (an Open session
+    // asks nothing for a writer not seen as an agent's)
     let r = env
         .block(env.phone.next(&mut seen, Duration::from_secs(20)))
-        .expect("a request on the phone");
+        .unwrap_or_else(|e| panic!("a request on the phone: {e:#}; {:?}", ls(&env)));
     let req = env.phone.open(&r).unwrap();
     let ctx = req.ctx().expect("the request's context");
     assert_eq!(ctx.agent.as_deref(), Some("Claude Code"), "{ctx:?}");
@@ -817,6 +819,37 @@ fn an_agent_writer_is_named_on_the_card() {
     assert_eq!(sealed(&env).unwrap().1, "bash");
     let (_, out, _) = read(&env, &path).wait(20);
     assert_eq!(out, new);
+}
+
+/// An agent's writer that the probe let in but whose descriptor shows late (a busy machine, where
+/// it is not back from `open` yet as the daemon first looks; test hook: the daemon's looks in the
+/// first 500 ms find no writer): it is looked for again while it holds the pipe, and its card
+/// still names it, instead of its value being sealed as a person's program's without a request.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn an_agent_writer_seen_late_is_still_named_on_the_card() {
+    let (env, path, _) = machine();
+    import(&env, &path, &["--reader", "fakereader"]);
+    std::fs::write(env.h().join("s/sealctl/test-writer-late"), b"").unwrap();
+    let new = canary();
+    let w = read_with(
+        &env,
+        &path,
+        &format!(r#"exec 3> "$F"; sleep 1; printf %s {new} >&3; exec 3>&-"#),
+        true,
+    );
+    let mut seen = Vec::new();
+    let r = env
+        .block(env.phone.next(&mut seen, Duration::from_secs(20)))
+        .unwrap_or_else(|e| panic!("a request on the phone: {e:#}; {:?}", ls(&env)));
+    let req = env.phone.open(&r).unwrap();
+    let ctx = req.ctx().expect("the request's context");
+    assert_eq!(ctx.agent.as_deref(), Some("Claude Code"), "{ctx:?}");
+    assert_eq!(ctx.command, "bash · writes ~/.config/tool/token", "{ctx:?}");
+    env.block(env.phone.auto(&r, &Answer::Session)).unwrap();
+    assert_eq!(w.wait(30).0, 0);
+    assert!(until(20, || sealed(&env).is_some()), "{:?}", ls(&env));
+    assert_eq!(sealed(&env).unwrap().1, "bash");
 }
 
 /// A reader that opens the path while a program writes it shares the pipe with that writer: the

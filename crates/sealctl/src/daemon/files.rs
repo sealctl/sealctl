@@ -888,14 +888,26 @@ struct Captured {
     writer: Option<Writer>,
 }
 
-/// The program that holds the pipe to write, if one does now.
+/// The program that holds the pipe to write, if one does now. Of several, one that none of the
+/// others is a parent of: a shell that opened it (`exec 3> path`) rather than the command it runs
+/// meanwhile, which inherited the descriptor.
 fn writer_of(pipe: (u64, u64), me: i32) -> Option<Writer> {
-    let pid = *reader::writers(pipe.0, pipe.1, me).first()?;
-    let chain = caller::chain(pid, 32);
-    let proc = chain.first().filter(|p| p.pid == pid)?;
+    let pids = reader::writers(pipe.0, pipe.1, me);
+    // each one's chain starts with itself; one that ended meanwhile has none
+    let chains: Vec<_> = pids
+        .iter()
+        .map(|&pid| caller::chain(pid, 32))
+        .filter(|c| c.first().is_some_and(|p| pids.contains(&p.pid)))
+        .collect();
+    let chain = chains
+        .iter()
+        .find(|c| !c.iter().skip(1).any(|p| pids.contains(&p.pid)))
+        .or(chains.first())?;
+    let proc = &chain[0];
+    let pid = proc.pid;
     Some(Writer {
         by: reader::trimmed(proc),
-        agent: reader::agent_of(pid, &chain),
+        agent: reader::agent_of(pid, chain),
         cwd: caller::cwd_of(pid),
         exe: reader::program(proc),
     })
@@ -948,6 +960,20 @@ fn test_probe_pause() {
             }
         }
     }
+}
+
+/// Tests only (`test-hooks`): while the file `test-writer-late` is in the state folder, the
+/// probe's looks for the writer find none in the first 500 ms after `since`, as on a busy machine
+/// where the writer the probe let in is not back from `open` yet.
+fn test_writer_late(since: Instant) -> bool {
+    #[cfg(feature = "test-hooks")]
+    if since.elapsed() < Duration::from_millis(500)
+        && paths::state_dir().is_ok_and(|d| d.join("test-writer-late").exists())
+    {
+        return true;
+    }
+    let _ = since;
+    false
 }
 
 fn probe_once(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Probe {
@@ -1008,23 +1034,48 @@ fn probe_once(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Probe {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         Err(_) => return Probe::Nothing,
     }
-    // who writes, while it still holds the pipe (one that wrote and closed at once is gone)
-    let writer = writer_of(pipe, me);
-    let by = writer
-        .as_ref()
-        .map(|w| w.by.clone())
-        .unwrap_or_else(|| "a program".into());
+    // Who writes, while it still holds the pipe (one that wrote and closed at once is gone). The
+    // writer this read end let in is counted by the pipe as soon as the probe opens it, but its
+    // descriptor shows only once it is back from `open`, which a busy machine can delay past a
+    // first look (as a reader's, `find_reader`). Unseen, an agent's writer would be taken for a
+    // person's program, which an Open session does not ask about: so it is looked for again for
+    // as long as the pipe is held to write, every 10 ms for [`FIND_LIMIT`], then every 250 ms.
+    let since = Instant::now();
+    let look = || {
+        if test_writer_late(since) {
+            return None;
+        }
+        writer_of(pipe, me)
+    };
+    let mut writer = look();
+    let mut looked = Instant::now();
+    let by = |w: &Option<Writer>| {
+        w.as_ref()
+            .map(|w| w.by.clone())
+            .unwrap_or_else(|| "a program".into())
+    };
     let mut shared = !reader::holders(pipe.0, pipe.1, me).is_empty();
     let until = Instant::now() + TAKE_LIMIT;
     loop {
         if ctl.stopped() {
             return Probe::Nothing;
         }
+        if writer.is_none() {
+            let every = if since.elapsed() < FIND_LIMIT {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_millis(250)
+            };
+            if looked.elapsed() >= every {
+                writer = look();
+                looked = Instant::now();
+            }
+        }
         match f.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if got.len() + n > files::MAX_SIZE as usize {
-                    not_sealed(d, ctl, &by, writer.as_ref(), "it is over 64 KiB");
+                    not_sealed(d, ctl, &by(&writer), writer.as_ref(), "it is over 64 KiB");
                     return Probe::Nothing;
                 }
                 got.extend_from_slice(&buf[..n]);
@@ -1034,7 +1085,7 @@ fn probe_once(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Probe {
                     not_sealed(
                         d,
                         ctl,
-                        &by,
+                        &by(&writer),
                         writer.as_ref(),
                         "it did not finish writing within 30 seconds",
                     );
@@ -1052,7 +1103,7 @@ fn probe_once(d: &Daemon, ctl: &Ctl, pipe: (u64, u64)) -> Probe {
         not_sealed(
             d,
             ctl,
-            &by,
+            &by(&writer),
             writer.as_ref(),
             "another program read it at the same time",
         );
