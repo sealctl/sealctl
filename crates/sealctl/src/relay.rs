@@ -9,6 +9,10 @@
 //! at most three times), the daily limit (scope `phone`) is not retried (exit 7);
 //! `401 clock_skew` is exit 12. Only method, path, status and duration are logged, never
 //! headers or bodies.
+//!
+//! A developer relay can ask for a key on every call (`SEALCTL_RELAY_KEY`, SPEC 4): when the
+//! variable is set and not empty, it goes out as `X-Sealctl-Staging-Key` on every HTTP call and
+//! WebSocket upgrade, marked sensitive and never logged.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +32,41 @@ use crate::exit::{self, fail};
 /// The status page every relay error points to.
 pub const STATUS_PAGE: &str = "https://sealctl.com/status";
 
+/// The environment variable with a developer relay's key (SPEC 4).
+pub const RELAY_KEY_ENV: &str = "SEALCTL_RELAY_KEY";
+
+/// The header that carries it.
+pub const RELAY_KEY_HEADER: &str = "x-sealctl-staging-key";
+
+/// The key from `SEALCTL_RELAY_KEY` as a sensitive header value; `None` when unset or empty.
+/// A value that cannot be a header (control characters, not ASCII) is exit 2.
+fn relay_key() -> Result<Option<HeaderValue>> {
+    relay_key_from(std::env::var_os(RELAY_KEY_ENV))
+}
+
+fn relay_key_from(v: Option<std::ffi::OsString>) -> Result<Option<HeaderValue>> {
+    let Some(v) = v.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let bad = || {
+        fail(
+            exit::USAGE,
+            format!("{RELAY_KEY_ENV} must be printable ASCII without spaces."),
+        )
+    };
+    let s = v.into_string().map_err(|_| bad())?;
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if !s.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(bad());
+    }
+    let mut h = HeaderValue::from_str(s).map_err(|_| bad())?;
+    h.set_sensitive(true);
+    Ok(Some(h))
+}
+
 /// A WebSocket to the relay.
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -36,6 +75,8 @@ pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct Relay {
     origin: String,
     http: reqwest::Client,
+    /// `SEALCTL_RELAY_KEY`, for the WebSocket upgrades (the HTTP client sends it by default).
+    key: Option<HeaderValue>,
 }
 
 /// An HTTP answer.
@@ -144,6 +185,17 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
 pub fn error_for(answer: &Answer) -> anyhow::Error {
     let code = answer.error();
     match answer.status {
+        401 if code == "staging_key" => {
+            let set = std::env::var_os(RELAY_KEY_ENV).is_some_and(|v| !v.is_empty());
+            fail(
+                exit::RELAY,
+                if set {
+                    format!("The relay refused the developer key in {RELAY_KEY_ENV}.")
+                } else {
+                    format!("This relay needs a developer key: set {RELAY_KEY_ENV}.")
+                },
+            )
+        }
         401 if code == "clock_skew" => {
             let minutes = answer.body["time"]
                 .as_u64()
@@ -202,14 +254,21 @@ pub fn error_for(answer: &Answer) -> anyhow::Error {
 impl Relay {
     /// A client for `origin` (already validated).
     pub fn new(origin: &str) -> Result<Relay> {
+        let key = relay_key()?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(k) = &key {
+            headers.insert(RELAY_KEY_HEADER, k.clone());
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .user_agent(concat!("sealctl/", env!("CARGO_PKG_VERSION")))
+            .default_headers(headers)
             .build()
             .context("HTTP client")?;
         Ok(Relay {
             origin: origin.trim_end_matches('/').to_string(),
             http,
+            key,
         })
     }
 
@@ -368,6 +427,9 @@ impl Relay {
         hdrs.insert("Sealctl-Key", HeaderValue::from_str(&h.key)?);
         hdrs.insert("Sealctl-Time", HeaderValue::from_str(&h.time)?);
         hdrs.insert("Sealctl-Signature", HeaderValue::from_str(&h.signature)?);
+        if let Some(k) = &self.key {
+            hdrs.insert(RELAY_KEY_HEADER, k.clone());
+        }
         let connector = if self.origin.starts_with("https://") {
             Some(tokio_tungstenite::Connector::Rustls(tls_config()?))
         } else {
@@ -605,6 +667,35 @@ mod tests {
             exit::code_of(&error_for(&a(429, json!({"scope": "phone"})))),
             exit::LIMIT
         );
+    }
+
+    #[test]
+    fn the_relay_key_is_optional_sensitive_and_header_safe() {
+        use std::ffi::OsString;
+        assert!(relay_key_from(None).unwrap().is_none());
+        assert!(relay_key_from(Some(OsString::new())).unwrap().is_none());
+        assert!(relay_key_from(Some(OsString::from("  "))).unwrap().is_none());
+        let k = relay_key_from(Some(OsString::from("abc-DEF_123\n")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(k.to_str().unwrap(), "abc-DEF_123");
+        assert!(k.is_sensitive());
+        assert!(!format!("{k:?}").contains("abc"));
+        for bad in ["a\u{1}b", "a\rb", "caf\u{e9}", "a b", "a\tb"] {
+            let e = relay_key_from(Some(OsString::from(bad))).unwrap_err();
+            assert_eq!(exit::code_of(&e), exit::USAGE);
+            assert!(!e.to_string().contains(bad), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_relay_that_wants_a_key_says_so() {
+        let e = error_for(&Answer {
+            status: 401,
+            body: json!({"error": "staging_key"}),
+        });
+        assert_eq!(exit::code_of(&e), exit::RELAY);
+        assert!(e.to_string().contains("SEALCTL_RELAY_KEY"), "{e}");
     }
 
     #[test]

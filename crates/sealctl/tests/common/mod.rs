@@ -25,6 +25,9 @@ pub struct Env {
     pub rt: tokio::runtime::Runtime,
     pub machine: Option<Machine>,
     owner: bool,
+    /// The relay's developer key (`SEALCTL_RELAY_KEY`), given to `sealctl` and the phone: taken
+    /// from the test's environment for a live relay, set by [`Env::fake_keyed`] for the fake.
+    pub relay_key: Option<String>,
 }
 
 /// The live relay to test against, if any.
@@ -126,16 +129,31 @@ impl Env {
         Self::with(opts, true)
     }
 
+    /// The fake relay asking for `key` on every call (a staging relay with `STAGING_KEY`);
+    /// `sealctl` and the phone both get it.
+    pub fn fake_keyed(opts: Options, key: &str) -> Env {
+        let f = FakeRelay::start(opts);
+        f.require_relay_key(Some(key));
+        Self::build(f.origin.clone(), Some(f), Some(key.to_string()))
+    }
+
     fn with(opts: Options, allow_live: bool) -> Env {
-        let (origin, fake) = match live_relay().filter(|_| allow_live) {
-            Some(o) => (o, None),
+        match live_relay().filter(|_| allow_live) {
+            // a live staging relay may ask for its key: the test's own SEALCTL_RELAY_KEY
+            Some(o) => {
+                let key = std::env::var("SEALCTL_RELAY_KEY").ok().filter(|k| !k.is_empty());
+                Self::build(o, None, key)
+            }
             None => {
                 let f = FakeRelay::start(opts);
-                (f.origin.clone(), Some(f))
+                Self::build(f.origin.clone(), Some(f), None)
             }
-        };
+        }
+    }
+
+    fn build(origin: String, fake: Option<FakeRelay>, relay_key: Option<String>) -> Env {
         let home = tempfile::Builder::new().prefix("sc").tempdir_in("/tmp").unwrap();
-        let phone = Arc::new(Phone::new(&origin));
+        let phone = Arc::new(Phone::new(&origin).with_relay_key(relay_key.clone()));
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -149,6 +167,7 @@ impl Env {
             rt,
             machine: None,
             owner: true,
+            relay_key,
         }
     }
 
@@ -168,6 +187,7 @@ impl Env {
             rt,
             machine: None,
             owner: false,
+            relay_key: self.relay_key.clone(),
         }
     }
 
@@ -195,6 +215,9 @@ impl Env {
             .current_dir(h);
         if let Ok(l) = std::env::var("SEALCTL_LOG") {
             c.env("SEALCTL_LOG", l);
+        }
+        if let Some(k) = &self.relay_key {
+            c.env("SEALCTL_RELAY_KEY", k);
         }
         c
     }

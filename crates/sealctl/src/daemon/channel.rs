@@ -95,6 +95,13 @@ pub async fn run(d: Arc<Daemon>) {
             Ok(ws) => ws,
             Err(e) => {
                 if let Some(a) = relay::refused(&e) {
+                    // A developer relay that wants a key this daemon does not have (or not
+                    // this one): final, as the key comes from the environment the daemon
+                    // started with. Say why once and stop; the next open tries again.
+                    if a.status == 401 && a.error() == "staging_key" {
+                        log::warn!("machine channel stopped: {:#}", relay::error_for(a));
+                        return;
+                    }
                     if a.status == 404 {
                         log::info!("this relay has no machine channel: report requests for 6 hours");
                         if !report_loop(&d, Duration::from_secs(6 * 3600)).await {

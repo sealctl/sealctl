@@ -16,7 +16,7 @@ spec.loader.exec_module(sel)
 
 CRATES = sel.workspace()
 RULES = sel.load_map()
-ALL_IT = {"boot", "daemon", "leak", "long_ops", "migrate", "pairing", "project", "recover", "scan", "seal_from",
+ALL_IT = {"boot", "daemon", "leak", "long_ops", "migrate", "pairing", "project", "recover", "relay_key", "scan", "seal_from",
           "secrets", "session", "stores", "unseal", "volumes", "files"}
 
 
