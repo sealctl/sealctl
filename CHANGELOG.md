@@ -31,6 +31,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - A request an AI agent makes now shows the desktop notification `Approve on your phone` too.
   The agent reads `Waiting for your phone`, but only you can approve, and a background session's
   request used to wait unnoticed until it expired (SPEC 5.2).
+- The session's hard stop is 24 hours after the first approved `open`, no longer 02:00 local time
+  when that came first, so a session is not cut off at night while you work. A session that locked
+  on idle and is opened again keeps its 24 hours and its credit; the first `open` after the hard
+  stop starts both over. `sealctl status` names the day when the stop is not today:
+  `hard stop tomorrow 09:15` (SPEC 6.4).
 
 ### Fixed
 

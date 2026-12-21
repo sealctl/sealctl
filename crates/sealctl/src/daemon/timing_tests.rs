@@ -287,41 +287,75 @@ async fn past_the_hard_stop_a_session_hands_out_no_key_before_the_tick() {
     assert_eq!(d.st().saved.worked, 0, "the hard stop reset the credit");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_session_first_opened_at_07_15_is_open_at_23_59_and_stops_at_02_00() {
-    let (d, _) = testing::daemon(DEAD);
-    let local = |day: i8, h: i8, m: i8| {
-        jiff::civil::date(2027, 1, day)
-            .at(h, m, 0, 0)
-            .to_zoned(jiff::tz::TimeZone::system())
-            .unwrap()
-            .timestamp()
-            .as_millisecond() as u64
-    };
-    let first = local(15, 7, 15);
-    d.t.set_now(first);
-    open(&d, &store_items()).await;
-    assert_eq!(d.st().saved.first_open, Some(first));
-    assert_eq!(session::hard_stop(first), local(16, 2, 0));
-    // a use every minute up to 23:59: past 14 hours (21:15) and still Open
-    let mut t = first;
-    for until in [local(15, 23, 59), local(16, 1, 59)] {
-        while t < until {
-            t += 60_000;
-            d.t.set_now(t);
-            d.st().saved.work(t);
-        }
-        d.tick().await;
-        assert!(d.st().open, "still Open at {}", session::hhmm(t));
+/// Works (a use every minute) from the session's last work moment to `until`.
+fn work_until(d: &Daemon, until: u64) {
+    let mut t = d.st().saved.last_work;
+    while t < until {
+        t = (t + 60_000).min(until);
+        d.t.set_now(t);
+        d.st().saved.work(t);
     }
-    // 02:00: the hard stop locks and resets the credit
-    d.t.set_now(local(16, 2, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_in_use_stops_24_hours_after_the_first_open() {
+    let (d, _) = testing::daemon(DEAD);
+    open(&d, &store_items()).await;
+    let stop = t0() + 24 * 3_600_000;
+    assert_eq!(d.status()["hardStop"], stop);
+    // every hour of the day, through any local 02:00, up to the last second
+    for h in 1..24 {
+        work_until(&d, t0() + h * 3_600_000);
+        d.tick().await;
+        assert!(d.st().open, "still Open after {h} h");
+    }
+    work_until(&d, stop - 1_000);
+    d.tick().await;
+    assert!(d.st().open);
+    // the hard stop locks and resets the credit
+    d.t.set_now(stop);
     d.tick().await;
     settle().await;
-    let st = d.st();
-    assert!(!st.open);
-    assert_eq!(st.saved.worked, 0);
-    assert!(st.saved.first_open.is_none());
+    {
+        let st = d.st();
+        assert!(!st.open);
+        assert_eq!(st.saved.worked, 0);
+        assert!(st.saved.first_open.is_none());
+    }
+    // the next open starts a new 24 hours, from its own time
+    let next = stop + 3 * 3_600_000;
+    d.t.set_now(next);
+    open(&d, &store_items()).await;
+    assert_eq!(d.st().saved.first_open, Some(next));
+    assert_eq!(d.st().saved.worked, 1);
+    assert_eq!(d.status()["hardStop"], next + 24 * 3_600_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_reopened_after_an_idle_lock_keeps_its_24_hours_and_credit() {
+    let (d, _) = testing::daemon(DEAD);
+    open(&d, &store_items()).await;
+    work_until(&d, t0() + 3_600_000);
+    let worked = d.st().saved.worked;
+    // idle for longer than any allowance: locked
+    let back = t0() + 10 * 3_600_000;
+    d.t.set_now(back);
+    d.tick().await;
+    settle().await;
+    assert!(!d.st().open);
+    open(&d, &store_items()).await;
+    assert_eq!(d.st().saved.first_open, Some(t0()));
+    assert_eq!(d.st().saved.worked, worked + 1);
+    // and still stops 24 hours after the first open, not after this one
+    let stop = t0() + 24 * 3_600_000;
+    work_until(&d, stop - 1_000);
+    d.tick().await;
+    assert!(d.st().open);
+    d.t.set_now(stop);
+    d.tick().await;
+    settle().await;
+    assert!(!d.st().open);
+    assert_eq!(d.st().saved.worked, 0);
 }
 
 #[tokio::test(start_paused = true)]
