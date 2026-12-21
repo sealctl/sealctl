@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
-    /// First `open` granted today, Unix ms.
+    /// First `open` granted in this 24-hour window (SPEC 6.4), Unix ms.
     pub first_open: Option<u64>,
     /// Minutes worked since the first open.
     pub worked: u64,
@@ -37,9 +37,8 @@ pub struct Saved {
 /// down from the last `left` it heard.
 pub const DEADLINE_LATER_MS: u64 = 2 * 60_000;
 
-/// ... or this much earlier: a wall clock set back (less than the minute that locks), or a move
-/// to another time zone bringing 02:00, and so the hard stop, closer. The allowance itself
-/// never shrinks while Open.
+/// ... or this much earlier: a wall clock set back (less than the minute that locks). The
+/// allowance itself never shrinks while Open.
 pub const DEADLINE_EARLIER_MS: u64 = 60_000;
 
 /// At most one status for a moved deadline in this time, sent or failed.
@@ -147,46 +146,13 @@ pub fn idle_allowance(cap: u64, base: u64, rate: u64, worked: u64) -> u64 {
     cap.min(base.saturating_add(rate.saturating_mul(worked)))
 }
 
-/// The longest a session lasts after the first `open` granted today (SPEC 6.4): the hard stop
-/// is 02:00 local time or this long after the first open, whichever comes first.
+/// How long after its first granted `open` a session stops, whatever the work (SPEC 6.4).
 pub const HARD_STOP_AFTER_MS: u64 = 24 * 3_600_000;
 
-/// The hard stop for a session first opened at `first_open` (Unix ms): 02:00 local time or 24
-/// hours after the first open ([`HARD_STOP_AFTER_MS`]), whichever comes first.
+/// The hard stop for a session first opened at `first_open` (Unix ms): 24 hours later
+/// ([`HARD_STOP_AFTER_MS`]), whatever the local time or the time zone.
 pub fn hard_stop(first_open: u64) -> u64 {
-    hard_stop_in(first_open, &TimeZone::system())
-}
-
-/// [`hard_stop`] in the time zone `tz`.
-pub fn hard_stop_in(first_open: u64, tz: &TimeZone) -> u64 {
-    let latest = first_open.saturating_add(HARD_STOP_AFTER_MS);
-    let Some(start) = crate::clock::from_ms(first_open) else {
-        return latest;
-    };
-    let first_day = start.to_zoned(tz.clone()).date();
-    let mut day = first_day;
-    for _ in 0..3 {
-        // 02:00 that day. In a DST gap it does not exist: the moment the clock jumps past it.
-        // In a fold it comes twice: the first of the two after the first open.
-        let two = tz.to_ambiguous_zoned(day.at(2, 0, 0, 0));
-        let times = match two.offset() {
-            jiff::tz::AmbiguousOffset::Fold { .. } => {
-                vec![two.clone().earlier(), two.later()]
-            }
-            _ => vec![two.compatible()],
-        };
-        for t in times.into_iter().flatten() {
-            let ms = t.timestamp().as_millisecond();
-            if ms > first_open as i64 {
-                return (ms as u64).min(latest);
-            }
-        }
-        match day.tomorrow() {
-            Ok(d) => day = d,
-            Err(_) => break,
-        }
-    }
-    latest
+    first_open.saturating_add(HARD_STOP_AFTER_MS)
 }
 
 /// `HH:MM` of a Unix ms time, local.
@@ -194,6 +160,29 @@ pub fn hhmm(ms: u64) -> String {
     crate::clock::from_ms(ms)
         .map(|t| t.to_zoned(TimeZone::system()).strftime("%H:%M").to_string())
         .unwrap_or_default()
+}
+
+/// The hard stop `stop` as `sealctl status` shows it at `now` (Unix ms), local: `09:15` when it
+/// is today, else `tomorrow 09:15`.
+pub fn stop_time(stop: u64, now: u64) -> String {
+    stop_time_in(stop, now, &TimeZone::system())
+}
+
+/// [`stop_time`] in the time zone `tz`.
+fn stop_time_in(stop: u64, now: u64, tz: &TimeZone) -> String {
+    let local = |ms| crate::clock::from_ms(ms).map(|t| t.to_zoned(tz.clone()));
+    let (Some(stop), Some(now)) = (local(stop), local(now)) else {
+        return String::new();
+    };
+    let format = if stop.date() <= now.date() {
+        "%H:%M"
+    } else if now.date().tomorrow().is_ok_and(|d| d == stop.date()) {
+        "tomorrow %H:%M"
+    } else {
+        // 24 hours can reach past tomorrow: opened just before a 23-hour day (clocks forward)
+        "%-d %b %H:%M"
+    };
+    stop.strftime(format).to_string()
 }
 
 /// RFC 3339 with offset.
@@ -444,143 +433,49 @@ mod tests {
     }
 
     #[test]
-    fn hard_stop_is_at_most_a_day() {
+    fn the_hard_stop_is_24_hours_after_the_first_open() {
         let t0 = 1_800_000_000_000u64;
-        let h = hard_stop(t0);
-        assert!(h > t0);
-        assert!(h <= t0 + HARD_STOP_AFTER_MS);
-        let a_day = h == t0 + HARD_STOP_AFTER_MS;
-        assert!(a_day || hhmm(h) == "02:00");
-        // in other zones too: the next 02:00 local, or 24 hours
-        for tz in [
-            "Europe/Warsaw",
-            "America/Los_Angeles",
-            "Asia/Kolkata",
-            "Pacific/Chatham",
-        ] {
-            // build sandboxes (nix) may have no time zone database
-            let Ok(zone) = jiff::tz::TimeZone::get(tz) else {
-                continue;
-            };
-            let start = crate::clock::from_ms(t0).unwrap().to_zoned(zone.clone());
-            let two = start.date().at(2, 0, 0, 0).to_zoned(zone.clone()).unwrap();
-            let two = if two.timestamp() > start.timestamp() {
-                two
-            } else {
-                start
-                    .date()
-                    .tomorrow()
-                    .unwrap()
-                    .at(2, 0, 0, 0)
-                    .to_zoned(zone.clone())
-                    .unwrap()
-            };
-            let want = (two.timestamp().as_millisecond() as u64).min(t0 + HARD_STOP_AFTER_MS);
-            assert!(want > t0 && want <= t0 + HARD_STOP_AFTER_MS, "{tz}");
-            assert_eq!(hard_stop_in(t0, &zone), want, "{tz}");
-        }
-    }
-
-    /// Europe/Warsaw as a POSIX rule, so the tests run without a time zone database.
-    fn warsaw() -> TimeZone {
-        TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap()
-    }
-
-    fn ms(s: &str) -> u64 {
-        s.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64
-    }
-
-    #[test]
-    fn a_session_first_opened_at_07_15_is_open_at_23_59_and_stops_at_02_00() {
-        let warsaw = warsaw();
-        // 07:15 CET
-        let first_open = ms("2027-01-15T06:15:00Z");
-        let stop = hard_stop_in(first_open, &warsaw);
-        // 23:59 the same day: still before the stop
-        assert!(ms("2027-01-15T22:59:00Z") < stop);
-        // 02:00 the next night, 18 h 45 min after the first open (before 24 hours)
-        assert_eq!(stop, ms("2027-01-16T01:00:00Z"));
-        assert_eq!(stop - first_open, (18 * 60 + 45) * 60_000);
-        // the same through `Saved`, in this machine's zone
-        let local = |day: i8, h: i8, m: i8| {
-            jiff::civil::date(2027, 1, day)
-                .at(h, m, 0, 0)
-                .to_zoned(TimeZone::system())
-                .unwrap()
-                .timestamp()
-                .as_millisecond() as u64
-        };
-        let s = Saved {
-            first_open: Some(local(15, 7, 15)),
+        assert_eq!(hard_stop(t0), t0 + 86_400_000);
+        let mut s = Saved {
+            first_open: Some(t0),
             ..Saved::default()
         };
-        assert!(!s.past_hard_stop(local(15, 23, 59)));
-        assert!(!s.past_hard_stop(local(16, 1, 59)));
-        assert!(s.past_hard_stop(local(16, 2, 0)));
+        assert!(!s.past_hard_stop(t0));
+        assert!(!s.past_hard_stop(t0 + 86_400_000 - 1));
+        assert!(s.past_hard_stop(t0 + 86_400_000));
+        // work does not move it
+        s.work(t0 + 80_000_000);
+        assert!(s.past_hard_stop(t0 + 86_400_000));
+        // no window, no stop
+        s.reset_credit();
+        assert!(!s.past_hard_stop(t0 + 86_400_000));
     }
 
     #[test]
-    fn a_session_first_opened_at_03_00_runs_until_02_00_the_next_night() {
-        // about 23 hours, the longest a session runs to 02:00
-        assert_eq!(
-            hard_stop_in(ms("2027-01-15T02:00:00Z"), &warsaw()),
-            ms("2027-01-16T01:00:00Z")
-        );
-    }
-
-    #[test]
-    fn hard_stop_across_daylight_saving_changes() {
-        // POSIX rules, so the test runs without a time zone database: Europe/Warsaw and
-        // America/Los_Angeles as of 2026
-        let warsaw = warsaw();
-        let la = jiff::tz::TimeZone::posix("PST8PDT,M3.2.0,M11.1.0").unwrap();
-        // autumn: 02:00 to 02:59 come twice (03:00 CEST back to 02:00 CET). Opened at 02:30
-        // CEST, the next 02:00 is the second one, half an hour later.
-        assert_eq!(
-            hard_stop_in(ms("2026-10-25T00:30:00Z"), &warsaw),
-            ms("2026-10-25T01:00:00Z")
-        );
-        // opened the evening before: the first 02:00 (CEST)
-        assert_eq!(
-            hard_stop_in(ms("2026-10-24T18:00:00Z"), &warsaw),
-            ms("2026-10-25T00:00:00Z")
-        );
-        // opened at the second 02:00 (CET): the next 02:00 is 24 hours away, the same moment
-        assert_eq!(
-            hard_stop_in(ms("2026-10-25T01:00:00Z"), &warsaw),
-            ms("2026-10-26T01:00:00Z")
-        );
-        // spring: 02:00 does not exist; the stop is when the clock jumps to 03:00 CEST
-        assert_eq!(
-            hard_stop_in(ms("2026-03-28T20:00:00Z"), &warsaw),
-            ms("2026-03-29T01:00:00Z")
-        );
-        // opened right after the jump: 02:00 the next night, 23 hours later
-        assert_eq!(
-            hard_stop_in(ms("2026-03-29T01:00:00Z"), &warsaw),
-            ms("2026-03-30T00:00:00Z")
-        );
-        // 01:00 to 01:59 come twice there; 02:00 PST once
-        assert_eq!(
-            hard_stop_in(ms("2026-11-01T08:30:00Z"), &la),
-            ms("2026-11-01T10:00:00Z")
-        );
-        // there the day before has 25 hours from 02:00 PDT to 02:00 PST: opened at 02:30 PDT,
-        // 24 hours comes first, at 01:30 PST
-        assert_eq!(
-            hard_stop_in(ms("2026-10-31T09:30:00Z"), &la),
-            ms("2026-11-01T09:30:00Z")
-        );
-        // opened exactly at 02:00: the next 02:00 is 24 hours away, the same moment
-        assert_eq!(
-            hard_stop_in(ms("2027-01-15T01:00:00Z"), &warsaw),
-            ms("2027-01-16T01:00:00Z")
-        );
-        // a minute before 02:00: one minute
-        assert_eq!(
-            hard_stop_in(ms("2027-01-15T00:59:00Z"), &warsaw),
-            ms("2027-01-15T01:00:00Z")
-        );
+    fn the_stop_is_shown_with_its_day_unless_it_is_today() {
+        // Europe/Warsaw as a POSIX rule, so the test runs without a time zone database
+        let warsaw = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+        let show = |stop: u64, now: &str| stop_time_in(stop, ms(now), &warsaw);
+        // first opened at 09:15 CET
+        let stop = hard_stop(ms("2027-01-15T08:15:00Z"));
+        assert_eq!(show(stop, "2027-01-15T08:15:00Z"), "tomorrow 09:15");
+        // 23:59, then midnight
+        assert_eq!(show(stop, "2027-01-15T22:59:59Z"), "tomorrow 09:15");
+        assert_eq!(show(stop, "2027-01-15T23:00:00Z"), "09:15");
+        assert_eq!(show(stop, "2027-01-16T08:14:00Z"), "09:15");
+        // midnight itself belongs to the next day
+        let midnight = hard_stop(ms("2027-01-14T23:00:00Z"));
+        assert_eq!(show(midnight, "2027-01-15T22:00:00Z"), "tomorrow 00:00");
+        // just past the stop, before the daemon's next sample
+        assert_eq!(show(midnight - 1, "2027-01-15T23:00:05Z"), "23:59");
+        // clocks forward: 24 hours are 25 on the clock face
+        let spring = hard_stop(ms("2027-03-27T20:00:00Z"));
+        assert_eq!(show(spring, "2027-03-27T20:00:00Z"), "tomorrow 22:00");
+        // opened at 23:30 before that 23-hour day: past tomorrow, so the date
+        let late = hard_stop(ms("2027-03-27T22:30:00Z"));
+        assert_eq!(show(late, "2027-03-27T22:30:00Z"), "29 Mar 00:30");
+        assert_eq!(show(late, "2027-03-28T10:00:00Z"), "tomorrow 00:30");
     }
 
     #[test]

@@ -81,7 +81,7 @@ fn describe(paired: &Paired, d: &approve::Delayed) -> (String, Option<String>) {
 fn open_line(d: &Value, now: u64) -> String {
     let stop = d["hardStop"]
         .as_u64()
-        .map(|h| format!(" · hard stop {}", session::hhmm(h)))
+        .map(|h| format!(" · hard stop {}", session::stop_time(h, now)))
         .unwrap_or_default();
     match (d["active"].as_bool(), d["locksAt"].as_u64()) {
         (Some(true), _) => {
@@ -511,7 +511,7 @@ mod tests {
             open_line(&d, STOP - 5 * 3_600_000),
             format!(
                 "Open · active · locks after 4 h idle · hard stop {}",
-                session::hhmm(STOP)
+                session::stop_time(STOP, STOP - 5 * 3_600_000)
             )
         );
     }
@@ -521,36 +521,22 @@ mod tests {
         let locks = STOP - 5 * 3_600_000;
         let d = json!({"left": 13_680, "active": false, "idleSecs": 720, "allowanceSecs": 14_400,
             "locksAt": locks, "hardStop": STOP});
-        let line = |now: u64| open_line(&d, now);
-        let stop = format!(" · hard stop {}", session::hhmm(STOP));
+        // the line without its hard stop, which reads as `stop_time` says at `now`
+        let line = |now: u64| {
+            let stop = format!(" · hard stop {}", session::stop_time(STOP, now));
+            let line = open_line(&d, now);
+            line.strip_suffix(&stop).map(str::to_owned).unwrap_or(line)
+        };
         let min = 60_000;
         // whole minutes, rounded down
-        assert_eq!(
-            line(locks - 227 * min - 30_000),
-            format!("Open · locks in 3 h 47 min{stop}")
-        );
-        assert_eq!(
-            line(locks - 227 * min),
-            format!("Open · locks in 3 h 47 min{stop}")
-        );
-        assert_eq!(
-            line(locks - 227 * min + 1),
-            format!("Open · locks in 3 h 46 min{stop}")
-        );
-        assert_eq!(line(locks - 180 * min), format!("Open · locks in 3 h{stop}"));
-        assert_eq!(
-            line(locks - 47 * min - 59_000),
-            format!("Open · locks in 47 min{stop}")
-        );
-        assert_eq!(line(locks - min), format!("Open · locks in 1 min{stop}"));
-        assert_eq!(
-            line(locks - 59_999),
-            format!("Open · locks in under a minute{stop}")
-        );
-        assert_eq!(
-            line(locks + 5_000),
-            format!("Open · locks in under a minute{stop}")
-        );
+        assert_eq!(line(locks - 227 * min - 30_000), "Open · locks in 3 h 47 min");
+        assert_eq!(line(locks - 227 * min), "Open · locks in 3 h 47 min");
+        assert_eq!(line(locks - 227 * min + 1), "Open · locks in 3 h 46 min");
+        assert_eq!(line(locks - 180 * min), "Open · locks in 3 h");
+        assert_eq!(line(locks - 47 * min - 59_000), "Open · locks in 47 min");
+        assert_eq!(line(locks - min), "Open · locks in 1 min");
+        assert_eq!(line(locks - 59_999), "Open · locks in under a minute");
+        assert_eq!(line(locks + 5_000), "Open · locks in under a minute");
     }
 
     #[test]
@@ -560,7 +546,10 @@ mod tests {
             "locksAt": STOP, "hardStop": STOP});
         assert_eq!(
             open_line(&d, STOP - 25 * 60_000),
-            format!("Open · locks in 25 min · hard stop {}", session::hhmm(STOP))
+            format!(
+                "Open · locks in 25 min · hard stop {}",
+                session::stop_time(STOP, STOP - 25 * 60_000)
+            )
         );
     }
 
@@ -569,7 +558,10 @@ mod tests {
         let d = json!({"left": 11_520, "hardStop": STOP});
         assert_eq!(
             open_line(&d, STOP - 5 * 3_600_000),
-            format!("Open · 3 h 12 min left · hard stop {}", session::hhmm(STOP))
+            format!(
+                "Open · 3 h 12 min left · hard stop {}",
+                session::stop_time(STOP, STOP - 5 * 3_600_000)
+            )
         );
         assert_eq!(open_line(&json!({"left": 1_800}), 0), "Open · 30 min left");
     }

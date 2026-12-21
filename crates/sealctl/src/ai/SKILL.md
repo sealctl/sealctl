@@ -34,8 +34,8 @@ message names the process) · 13 stopped part way (`--resume`, run by the user).
 - **Open**: uses go through without asking, except an AI agent's first use of a secret in a
   repository (the phone shows the agent, repository and names; the user can remember the
   answer) and secrets that ask on every use.
-- It locks after the idle allowance, at the hard stop (02:00, or 24 h after the day's first
-  approval), or when the user locks it. A lock wipes the keys and closes volumes.
+- It locks after the idle allowance, at the hard stop (24 h after the approval that first
+  opened it), or when the user locks it. A lock wipes the keys and closes volumes.
 - `sealctl status` shows which, without asking the phone. Don't run `sealctl lock` or
   `sealctl open` unless the user asks: a lock closes their volumes.
 - A secret set with `--own-approval` asks on every use. From 0.7.4 its card on the phone also
