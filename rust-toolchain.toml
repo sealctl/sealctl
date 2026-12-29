@@ -2,6 +2,6 @@
 # releases). Dependabot (package-ecosystem rust-toolchain) proposes new stable releases after
 # its cooldown. The MSRV job and the fuzz job override this with RUSTUP_TOOLCHAIN.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
