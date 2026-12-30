@@ -627,6 +627,11 @@ criteria = "safe-to-deploy"
 version = "0.61.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.windows-sys]]
+version = "0.101.0"
+criteria = "safe-to-run"
+notes = "0.101.0 (new; zbus 6.11 and zocket, Windows only: never built for sealctl, whose zbus is a Linux-only dependency) scanned by an AI agent (Claude) on 2026-12-30: generated Windows API bindings (constants, structs, unions, type aliases and windows-link link! imports, about 340,000 lines), no build script, no proc macros, windows-link 0.101 its only dependency; not a line-by-line review, not a human audit."
+
 [[exemptions.windows-targets]]
 version = "0.52.6"
 criteria = "safe-to-deploy"
@@ -726,6 +731,11 @@ criteria = "safe-to-deploy"
 [[exemptions.zerovec-derive]]
 version = "0.11.7"
 criteria = "safe-to-deploy"
+
+[[exemptions.zocket]]
+version = "0.3.0"
+criteria = "safe-to-run"
+notes = "0.3.0 (new; zbus 6.11 pulls it in on unix for its sockets, which in sealctl means Linux builds only: cargo tree -i zocket --target all shows zbus, from sealctl and secret-service, as its only user; from the zbus maintainers) scanned by an AI agent (Claude) on 2026-12-30, about 4,500 lines with control.rs (building and parsing SCM_RIGHTS and SCM_CREDENTIALS control messages) read in full: no build script, no proc macros, libc (windows-sys on Windows) its only dependency; unsafe is the libc socket calls (socket, connect, send, sendmsg, recvmsg, getsockopt, setsockopt, fcntl, getpeereid), CMSG header walks bounded by msg_controllen, and received fds taken into OwnedFd and made close-on-exec; no file, process or environment access outside doc examples and tests; not a line-by-line review, not a human audit."
 
 [[exemptions.zruntime]]
 version = "0.2.4"

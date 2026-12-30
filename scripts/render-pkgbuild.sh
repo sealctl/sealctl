@@ -19,7 +19,7 @@ pkgdesc="Phone-approved keys: secrets kept from AI agents, SSH, git signing, vol
 arch=('x86_64' 'aarch64')
 url="https://github.com/sealctl/sealctl"
 license=('MIT')
-depends=('gcc-libs' 'glibc')
+depends=('libgcc' 'glibc')
 optdepends=('restic: encrypted backups'
             'cryptsetup: encrypted LUKS volumes'
             'openssh: SSH agent and git signing')
