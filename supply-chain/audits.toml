@@ -145,11 +145,41 @@ criteria = "safe-to-deploy"
 version = "1.20.1"
 notes = "1.20.1 reviewed by an AI agent (Claude) on 2026-11-27: no build script (the generated files under src/gen are committed: type aliases, ToUInt impls and the op! macro), no proc macros, no_std and forbid(unsafe_code) at the crate root; no I/O or environment access; optional scale-info dependency only; not a human audit."
 
+[[audits.windows-link]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "0.2.1 -> 0.101.0"
+notes = "0.2.1 -> 0.101.0 diff reviewed by an AI agent (Claude) on 2026-12-30 (read in full, about 220 lines; Windows only here, through windows-sys 0.101 for zbus 6.11 and zocket, which sealctl builds only on Linux): edition 2024 and MSRV 1.85, clippy lint settings and a rewritten readme; link! now emits unsafe extern blocks, a function-pointer type alias of the same name, and an ordinal(N) form with a compile-time 1..=65535 check; still no_std, no build script, no dependencies, no I/O; not a human audit."
+
 [[audits.x25519-dalek]]
 who = "AI agent (Claude) for sealctl <support@sealctl.com>"
 criteria = "safe-to-deploy"
 version = "3.0.0"
 notes = "3.0.0 reviewed by an AI agent (Claude) on 2026-11-27: no build script, no proc macros, no unsafe code; no_std, about 300 lines wrapping curve25519-dalek's clamped scalar multiplication; no file, network, process or environment access (OS randomness only behind the optional getrandom feature); secret and shared-secret types zeroize on drop with the default feature; the bundled JPEG is a README image; not a cryptographic review, not a human audit."
+
+[[audits.zbus]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "6.5.0 -> 6.11.0"
+notes = "6.5.0 -> 6.11.0 diff (about 42,000 lines in 130 files) scanned by an AI agent (Claude) on 2026-12-30, with attention to unsafe, build scripts, proc macros and file, process and network access: still no build script; the D-Bus denial-of-service fixes (RUSTSEC-2026-0724, RUSTSEC-2026-0740: unknown message types and header fields no longer end the connection, a 16 KiB handshake line limit, the receive buffer grows as bytes arrive, a bus's invalid messages are ignored) plus match-rule fixes and serve_calls_sequentially; rustix and socket2 are replaced by zocket and direct libc calls; the new connection hand-over (systemd file descriptor store) is behind the handover feature, not enabled here (zoter is not in the tree); new unsafe in library code: fcntl O_NONBLOCK and ManuallyDrop from_raw_fd borrows in runtime/io, a SharedSignature that points into an Arc with Send and Sync impls, Message construction from bytes already validated, BorrowedFd::borrow_raw for received fds, geteuid/getegid externs, and Windows-only socket and hardware-profile calls; setrlimit, getgroups and socket() calls are in tests only; I/O stays the D-Bus session socket from DBUS_SESSION_BUS_ADDRESS or XDG_RUNTIME_DIR and the machine-id files (moved from fdo/peer.rs; launchctl only on macOS, as before); Linux only in sealctl; not a line-by-line review, not a human audit."
+
+[[audits.zbus_macros]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "6.5.0 -> 6.11.0"
+notes = "6.5.0 -> 6.11.0 diff reviewed by an AI agent (Claude) on 2026-12-30 (read in full, about 700 lines): zbus_utils 6.2.1, new #[zbus(save)] and #[zbus(resume)] method attributes for zbus's connection hand-over, which generate has_state, save_state, read_state and resume_state only for interfaces that mark them and check the method shapes, doc comments no longer cfg-dependent, and tests; no unsafe, no build script, no file, process or network access at compile time; not a human audit."
+
+[[audits.zbus_utils]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "6.1.0 -> 6.2.1"
+notes = "6.1.0 -> 6.2.1 diff reviewed by an AI agent (Claude) on 2026-12-30 (read in full, about 250 lines): the Variant and OwnedVariant derives return IncorrectType instead of panicking when a Structure has fewer fields than the type (fields.next() in place of remove(0)), new Signature::from_message_body_bytes parser entry, signature::Error implements core::error::Error, syn, quote and proc-macro2 move behind a new default codegen feature; no unsafe, no build script, no I/O; not a human audit."
+
+[[audits.zruntime]]
+who = "AI agent (Claude) for sealctl <support@sealctl.com>"
+criteria = "safe-to-run"
+delta = "0.2.4 -> 0.3.1"
+notes = "0.2.4 -> 0.3.1 diff (about 46,000 lines in 119 files, much of it CI, agent docs, benches and tests) scanned by an AI agent (Claude) on 2026-12-30, with attention to unsafe, build scripts, proc macros and file, process and network access: no build script or proc macros; rustix and socket2 are replaced by direct libc calls and zocket, so the epoll, kqueue and poll pollers, timerfd, pipe2, pidfd_open child waits and socket options now carry their own unsafe; new single-thread Event, channels and locks, with UnsafeCell access under the lock and unsafe Send and Sync impls on the shared ones; TCP split halves, host-name lookup on the unblock pool and yield_now; zbus 6.11 enables only the broadcast, event, lock and unblock features here, so the runtime, tcp, unix and process code is not built into sealctl; Linux only in sealctl; not a line-by-line review, not a human audit."
 
 [[trusted.aead]]
 criteria = "safe-to-deploy"

@@ -39,6 +39,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Fixed
 
+- Linux: D-Bus (desktop notifications, the Secret Service) uses zbus 6.11, which fixes
+  RUSTSEC-2026-0724 and RUSTSEC-2026-0740.
+- The Arch Linux package depends on `libgcc`, which replaced `gcc-libs` in Arch.
 - `sealctl run` passes the program's output on as it arrives: masking holds back only a tail that
   could be the start of a value, where it held back as many bytes as the longest value (a key file:
   kilobytes), so a service's log lines under systemd waited for later output or the exit.
