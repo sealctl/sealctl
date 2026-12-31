@@ -11,6 +11,7 @@
 // failure. The daemon waits a few seconds for the exit code and shows the notification another
 // way (osascript) when it is not 0 or does not come.
 
+import CoreServices
 import Foundation
 import UserNotifications
 
@@ -43,6 +44,11 @@ guard let id, !id.isEmpty else {
     FileHandle.standardError.write("\(usage)\n".data(using: .utf8)!)
     exit(2)
 }
+
+// macOS finds the icon (and the name) of a notification through Launch Services. A Homebrew
+// upgrade puts this app at a new path and nothing registers it there, so its notifications showed
+// no icon until the app was registered again: register it at its current path on every start.
+_ = LSRegisterURL(Bundle.main.bundleURL as CFURL, false)
 
 let center = UNUserNotificationCenter.current()
 
