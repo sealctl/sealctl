@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- macOS: desktop notifications show the sealctl icon again after a Homebrew upgrade. The
+  notifier registers itself with macOS at its current path each time it starts.
+
 ## 0.8.0 - 2026-12-30
 
 ### Added
